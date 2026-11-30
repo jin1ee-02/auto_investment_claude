@@ -41,6 +41,7 @@ function toast(msg, ms = 3500) {
   const t = $('#toast'); t.textContent = msg; t.hidden = false;
   clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), ms);
 }
+const report = (e) => { if (e !== STALE) toast(e.message, 6000); };
 window.addEventListener('unhandledrejection', (e) => { if (e.reason === STALE) e.preventDefault(); });
 const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { if (e !== STALE) toast(e.message, 6000); } };
 function modal(html) {
@@ -394,7 +395,7 @@ async function pageFund(cik, tab, period) {
   });
   show(fundTab);
 }
-const pageFundRerender = (cik, period) => { disposeCharts(); return pageFund(cik, fundTab, period).catch((e) => toast(e.message)); };
+const pageFundRerender = (cik, period) => { disposeCharts(); return pageFund(cik, fundTab, period).catch(report); };
 
 const MOVES = [['new', '신규 편입'], ['add', '비중 확대'], ['reduce', '비중 축소'], ['exit', '전량 청산']];
 const TREE_MODES = {
@@ -862,9 +863,9 @@ async function pageStocks() {
         <div class="table-wrap" style="max-height:calc(100vh - 260px)"><table id="stocks-table"></table></div></div>
       <p class="note" style="margin-top:16px">매수·매도 펀드 수는 직전 분기에도 공시한 펀드만 셉니다(주식 수 1% 이상 변화). 평균 비중은 보유 펀드 포트폴리오에서 이 종목이 차지하는 비중의 평균, 최대 비중은 가장 크게 담은 펀드입니다.</p>`;
     let t;
-    $('#sq').oninput = (e) => { clearTimeout(t); t = setTimeout(() => { v.q = e.target.value.trim(); pageStocks().catch(() => {}); }, 200); };
-    $('#smin').onchange = (e) => { v.minHolders = +e.target.value; pageStocks().catch(() => {}); };
-    view.querySelectorAll('#ssort button').forEach((b) => b.onclick = () => { v.sort = b.dataset.k; pageStocks().catch(() => {}); });
+    $('#sq').oninput = (e) => { clearTimeout(t); t = setTimeout(() => { v.q = e.target.value.trim(); pageStocks().catch(report); }, 200); };
+    $('#smin').onchange = (e) => { v.minHolders = +e.target.value; pageStocks().catch(report); };
+    view.querySelectorAll('#ssort button').forEach((b) => b.onclick = () => { v.sort = b.dataset.k; pageStocks().catch(report); });
   }
   $('#ssub').textContent = `추적 중인 ${d.filers}개 펀드가 ${d.periodLabel} 분기 말에 보유한 주식 전체 · 여러 펀드가 함께 들고 있거나 이번 분기에 함께 움직인 종목을 찾습니다`;
   view.querySelectorAll('#ssort button').forEach((b) => { b.classList.toggle('on', b.dataset.k === v.sort); b.setAttribute('aria-pressed', b.dataset.k === v.sort); });
