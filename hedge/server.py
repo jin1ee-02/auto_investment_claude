@@ -79,6 +79,7 @@ def _refresh_worker(funds, force):
             _refresh['done'] += 1
     finally:
         db.kv_set('last_refresh', time.time())
+        warm()
         _refresh.update(running=False, current='', finishedAt=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),
                         newPeriods=sorted(set(analysis.periods()) - before))
         start_backfill()
@@ -105,6 +106,7 @@ def start_backfill():
 
 
 def _backfill_worker(funds):
+    splits_changed = True       # until the split lookup says it wrote nothing
     try:
         universe = sources.history_universe()
         known = {r['cusip']: r['ticker'] for r in db.rows('SELECT cusip, ticker FROM securities WHERE ticker IS NOT NULL')}
@@ -119,16 +121,24 @@ def _backfill_worker(funds):
             # Cost bases change with every fund's past (prices are pooled), so the cache is cleared
             # every few funds rather than after each one: pages stay fast while this runs.
             if _backfill['done'] % 5 == 0:
-                analysis.invalidate()
+                analysis.invalidate(history_only=True)
+        analysis.invalidate(history_only=True)
         _backfill['current'] = '주식 분할 확인 (Yahoo Finance)'
         try:
             _backfill['splitsChecked'] = sources.check_splits(
                 progress=lambda i, n: _backfill.update(current=f'주식 분할 확인 (Yahoo Finance) {i}/{n}종목'))
+            splits_changed = bool(_backfill['splitsChecked'])
         except Exception as exc:         # market data is a nicety: the 13F rule still covers splits
             _backfill['errors'].append({'cik': '', 'name': '주식 분할 확인', 'error': f'{type(exc).__name__}: {exc}'})
     finally:
-        analysis.invalidate()
+        # New split records change prices everywhere; without any, only cost bases moved.
+        analysis.invalidate(history_only=not splits_changed)
         _backfill.update(running=False, current='')
+        warm()
+
+
+def warm():
+    threading.Thread(target=analysis.warm, name='warm', daemon=True).start()
 
 
 def _scheduler():
@@ -315,6 +325,55 @@ def consensus(period: str | None = None, minChange: float = 5.0, limit: int = 15
     return {**result, 'buys': buys[:limit], 'sells': sells[:limit], 'buyTotal': len(buys), 'sellTotal': len(sells)}
 
 
+# ───────────────────────────── API: stocks ─────────────────────────────
+
+@app.get('/api/search')
+def search(q: str = ''):
+    return analysis.search(q[:60], resolve_period(None))
+
+
+STOCK_SORTS = {
+    'holders': lambda r: (-r['holders'], -r['value']),
+    'net': lambda r: (-(r['buyers'] - r['sellers']), -r['buyers'], -r['holders']),
+    'new': lambda r: (-r['newCount'], -r['buyers'], -r['holders']),
+    'exit': lambda r: (-r['exitCount'], -r['sellers'], -r['prevHolders']),
+    'value': lambda r: -r['value'],
+    'conviction': lambda r: (-(r['avgWeight'] or 0), -r['holders']),
+}
+
+
+@app.get('/api/stocks')
+def stocks(period: str | None = None, sort: str = 'holders', minHolders: int = 1, q: str = '', limit: int = 300):
+    period = resolve_period(period)
+    if not period:
+        return {'rows': [], 'total': 0}
+    data = analysis.stock_index(period)
+    q = q.strip().lower()
+    rows = [r for r in data['rows'] if max(r['holders'], r['prevHolders']) >= minHolders
+            and (not q or q in (r['ticker'] or '').lower() or q in (r['name'] or '').lower() or q == (r['cusip'] or '').lower())]
+    rows.sort(key=STOCK_SORTS.get(sort, STOCK_SORTS['holders']))
+    matched = len(rows)
+    rows = attach_research([dict(r) for r in rows[:max(1, min(limit, 1000))]])
+    return {**{k: v for k, v in data.items() if k != 'rows'}, 'rows': rows, 'total': len(data['rows']), 'matched': matched}
+
+
+@app.get('/api/stocks/{key}')
+def stock(key: str, period: str | None = None):
+    period = resolve_period(period)
+    found = analysis.stock(key, period) if period else None
+    if not found:
+        # A key held only in other quarters: show the newest quarter that has it.
+        last = db.one("SELECT MAX(period) p FROM holdings WHERE key=? AND kind=''", (key,))
+        if last and last['p'] and last['p'] != period:
+            found = analysis.stock(key, last['p'])
+    if not found:
+        raise HTTPException(404, f'{key}: 추적 중인 펀드의 13F 에 없는 종목입니다')
+    marks = research.latest_marks()
+    return {**found, 'research': marks.get(found['ticker']) if found['ticker'] else None,
+            'researchable': research.is_us_ticker(found['ticker']),
+            'periods': [{'period': p, 'label': sources.period_label(p)} for p in analysis.periods()]}
+
+
 # ───────────────────────────── API: research ─────────────────────────────
 
 @app.get('/api/research')
@@ -391,6 +450,7 @@ def main():
     funds_seed.ensure_seed()
     sources.sync_history()
     research.start()
+    warm()
     start_backfill()
     threading.Thread(target=_scheduler, name='refresh', daemon=True).start()
     port = int(config.env('PORT', '8765'))

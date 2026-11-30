@@ -19,7 +19,15 @@
     <a href="#/consensus" data-tab="consensus"><b>2</b> 공통 매매</a>
     <a href="#/research" data-tab="research"><b>3</b> 리서치</a>
     <a href="#/trade" data-tab="trade"><b>4</b> 매매</a>
+    <span class="nav-sep" aria-hidden="true"></span>
+    <a href="#/stocks" data-tab="stocks">종목</a>
   </nav>
+  <div class="gsearch" id="gsearch" role="combobox" aria-haspopup="listbox" aria-owns="gpop" aria-expanded="false">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>
+    <input type="text" id="gq" name="global-search" placeholder="종목 · 펀드 검색" aria-label="종목 또는 펀드 검색" aria-autocomplete="list" aria-controls="gpop" autocomplete="off" spellcheck="false">
+    <kbd aria-hidden="true">/</kbd>
+    <div class="gpop" id="gpop" role="listbox" hidden></div>
+  </div>
   <div class="top-right">
     <div class="player" id="player" role="group" aria-label="배경 음악" hidden>
       <span class="eq" aria-hidden="true"><i></i><i></i><i></i></span>
