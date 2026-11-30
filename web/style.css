@@ -373,3 +373,16 @@ a.tag:hover { border-color: #555; }
 .matrix td.lab a:hover { text-decoration: underline; text-underline-offset: 3px; }
 @media (max-width: 1080px) { .gsearch { width: auto; flex: 1; max-width: 360px; } }
 @media (max-width: 680px) { .gsearch kbd { display: none; } .gpop { min-width: 0; } }
+.nav-sep { align-self: center; width: 1px; height: 16px; margin: 0 6px; background: var(--line-strong); }
+.hbar { display: inline-block; width: 64px; height: 4px; margin-left: 6px; vertical-align: middle; border-radius: 2px; background: var(--surface-3); overflow: hidden; }
+.hbar i { display: block; height: 100%; background: var(--text-2); }
+.split { display: inline-flex; align-items: center; gap: 6px; }
+.split .num { min-width: 1.5ch; font-size: 12px; text-align: center; }
+.bs { display: flex; width: 72px; height: 6px; gap: 1px; border-radius: 3px; overflow: hidden; background: var(--surface-3); }
+.bs i { display: block; height: 100%; }
+.bs i.b { background: var(--up); } .bs i.s { background: var(--down); }
+.head .right input[type=search] { width: 220px; height: 32px; border: 1px solid var(--line-strong); background: var(--bg); padding: 0 10px; border-radius: var(--r-ctl); font-size: 13px; }
+.loading { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 120px 16px; color: var(--text-3); font-size: 13px; }
+.loading i { width: 14px; height: 14px; border: 2px solid var(--line-strong); border-top-color: var(--text-2); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+main[aria-busy]:has(> .loading) { opacity: 1; }

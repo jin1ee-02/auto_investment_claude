@@ -20,28 +20,41 @@ from .sources import period_label, previous_period
 SPLIT_FACTORS = [1.5, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 40, 50]
 SPLIT_FACTORS += [1 / n for n in (2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 40, 50, 100)]
 
-_version = 0
+_version = 0            # holdings, filings, splits: everything
+_history_version = 0    # the long 13F record in `history`, which only cost basis and holding periods read
 _version_lock = threading.Lock()
 
 
-def invalidate():
-    """Call after any holdings write."""
-    global _version
+def invalidate(history_only=False):
+    """Call after any holdings write; `history_only` after writing only `history` rows.
+
+    The long-history backfill writes for many minutes. Clearing only what reads `history` keeps
+    the fund list, consensus and diffs cached while it runs.
+    """
+    global _version, _history_version
     with _version_lock:
-        _version += 1
+        _history_version += 1
+        if not history_only:
+            _version += 1
 
 
-def versioned(maxsize):
+def versioned(maxsize, history=False):
     """lru_cache that starts over whenever `invalidate()` is called.
 
+    Pass `history=True` for functions that read the `history` table, so `invalidate(history_only=True)` reaches them.
     Results are shared between callers, so callers must not mutate what they get back.
     """
     def wrap(fn):
         cache = functools.lru_cache(maxsize)(lambda _v, *args: fn(*args))
+        # One computation at a time per function: a request and the warm-up thread asking for the same
+        # result wait for each other instead of both computing it. Calls only go down the call graph,
+        # so the locks are always taken in the same order.
+        lock = threading.RLock()
 
         @functools.wraps(fn)
         def cached(*args):
-            return cache(_version, *args)
+            with lock:
+                return cache((_version, _history_version) if history else _version, *args)
         cached.uncached = fn
         return cached
     return wrap
@@ -348,7 +361,7 @@ def cost_basis(steps):
     return None if unknown or held <= 0 else cost / held
 
 
-@versioned(maxsize=64)
+@versioned(maxsize=64, history=True)
 def long_positions(cik, period):
     """Holding period and estimated cost of each share position `cik` holds at `period`, over its whole 13F record.
 
@@ -408,7 +421,7 @@ def _long_position(key, cik, period, filed, by_period, prices=None):
             'basisFrom': first if since_start else None}
 
 
-@versioned(maxsize=128)
+@versioned(maxsize=128, history=True)
 def position_history(cik, period):
     """For each share position held at `period`: how long it has been held and how its price moved.
 
@@ -585,7 +598,7 @@ def consensus(ciks, period, min_change=5.0):
             'funds': included, 'missing': missing, 'minChange': min_change, 'rows': out}
 
 
-@versioned(maxsize=64)
+@versioned(maxsize=64, history=True)
 def stock(key, period):
     """One security across every tracked fund: who holds it at `period`, what they did, and its long ownership record.
 
@@ -697,6 +710,61 @@ def stock(key, period):
     }
 
 
+@versioned(maxsize=16)
+def stock_index(period, min_change=1.0):
+    """Every share position any tracked fund holds at `period` (or held a quarter before), across all funds.
+
+    Per key: how many funds hold it now and a quarter ago (counting only funds that filed both quarters
+    for the change), how many bought and sold, total value, and the average and largest weight in a holder's book.
+    """
+    prev = previous_period(period)
+    totals = {c: v or 1 for c, v in db.run('SELECT cik, total_value FROM filings WHERE period=?', (period,))}
+    prev_totals = {c: v or 1 for c, v in db.run('SELECT cik, total_value FROM filings WHERE period=?', (prev,))}
+    names = dict(db.run('SELECT cik, name FROM funds'))
+    _, splits = market(prev, period)
+    now, before, meta = {}, {}, {}
+    for cik, key, ticker, name, cusip, value, shares in db.run(
+            "SELECT cik, key, ticker, name, cusip, value, shares FROM holdings WHERE period=? AND kind=''", (period,)):
+        if cik in names and shares > 0:
+            now.setdefault(key, {})[cik] = (value, shares)
+            meta[key] = (ticker, name, cusip)
+    for cik, key, ticker, name, cusip, value, shares in db.run(
+            "SELECT cik, key, ticker, name, cusip, value, shares FROM holdings WHERE period=? AND kind=''", (prev,)):
+        if cik in names and cik in totals and shares > 0:
+            before.setdefault(key, {})[cik] = (value, shares)
+            meta.setdefault(key, (ticker, name, cusip))
+    out = []
+    for key in now.keys() | before.keys():
+        cur, was = now.get(key, {}), before.get(key, {})
+        split = splits.get(key, 1)
+        acts = {}
+        for cik in (cur.keys() | was.keys()):
+            if cik not in prev_totals:
+                continue
+            if cik not in was:
+                acts[cik] = 'new'
+            elif cik not in cur:
+                acts[cik] = 'exit'
+            else:
+                acts[cik] = change_action(was[cik][1] * split, cur[cik][1], min_change)[0]
+        weights = {cik: v / totals[cik] * 100 for cik, (v, _) in cur.items()}
+        top = max(weights, key=weights.get) if weights else None
+        ticker, name, cusip = meta[key]
+        out.append({
+            'key': key, 'ticker': ticker, 'name': name, 'cusip': cusip,
+            'holders': len(cur), 'prevHolders': sum(1 for c in was if c in prev_totals),
+            'buyers': sum(1 for a in acts.values() if a in ('new', 'add')),
+            'sellers': sum(1 for a in acts.values() if a in ('reduce', 'exit')),
+            'newCount': sum(1 for a in acts.values() if a == 'new'),
+            'exitCount': sum(1 for a in acts.values() if a == 'exit'),
+            'value': sum(v for v, _ in cur.values()),
+            'avgWeight': sum(weights.values()) / len(weights) if weights else None,
+            'maxWeight': weights[top] if top else None, 'topHolder': names.get(top),
+        })
+    return {'period': period, 'periodLabel': period_label(period), 'prevLabel': period_label(prev),
+            'filers': len(totals), 'rows': out}
+
+
 def search(q, period, limit=10):
     """Funds and securities matching `q` (ticker, name or CUSIP), most relevant first."""
     q = q.strip()
@@ -717,3 +785,15 @@ def search(q, period, limit=10):
         return (0 if t == up else 1 if t.startswith(up) else 2, -s['holders'], -(s['value'] or 0))
     found.sort(key=score)
     return {'funds': funds, 'stocks': [{**s, 'lastLabel': period_label(s['last'])} for s in found[:limit]]}
+
+
+def warm(period=None):
+    """Compute the fund list for the default quarter ahead of the first request (run in a thread)."""
+    period = period or default_period()
+    if not period:
+        return
+    for (cik,) in db.run('SELECT cik FROM funds').fetchall():
+        try:
+            fund_summary(cik, period)
+        except Exception:       # a page request will surface it
+            pass

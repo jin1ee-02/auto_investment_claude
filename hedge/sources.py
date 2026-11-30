@@ -550,9 +550,12 @@ def check_splits(progress=None, batch=100, pause=8.0):
     comes back), so an empty batch is told apart by asking for AAPL alone: if that is empty too,
     the run stops and the rest waits for the next run (the scheduler retries hourly).
     """
-    upto = (db.one('SELECT MAX(period) p FROM history') or {}).get('p')
+    sig = db.one('SELECT COUNT(*) n, MAX(period) p FROM history')
+    upto = sig['p']
     if not upto:
         return 0
+    if db.kv_get('split_scan') == [sig['n'], upto]:
+        return 0                                    # nothing stored since the last complete run
     seen = {r['key']: r['upto'] for r in db.rows('SELECT key, upto FROM split_checks UNION ALL '
                                                   'SELECT key, upto FROM split_unknown')}
     size = {k: v for k, v in db.run('SELECT key, MAX(value) FROM history GROUP BY key')}
@@ -566,7 +569,7 @@ def check_splits(progress=None, batch=100, pause=8.0):
         chunk = todo[i:i + batch]
         found = yahoo_splits(chunk)
         if not found and not yahoo_splits(['AAPL']):
-            break                                   # rate-limited (or Yahoo is down): try again later
+            return done                             # rate-limited (or Yahoo is down): try again later
         with db.tx() as c:
             c.executemany('INSERT INTO split_unknown(key,upto) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET upto=excluded.upto',
                           [(key, upto) for key in chunk if key not in found])
@@ -577,6 +580,7 @@ def check_splits(progress=None, batch=100, pause=8.0):
                 c.execute('INSERT INTO split_checks(key,upto) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET upto=excluded.upto',
                           (key, upto))
         done += len(found)
+    db.kv_set('split_scan', [sig['n'], upto])
     return done
 
 

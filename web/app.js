@@ -175,11 +175,20 @@ async function route() {
   clearTimeout(state.timer); disposeCharts();
   const seq = ++state.navSeq;
   const [, tab = 'funds', arg, sub] = location.hash.split('/');
-  document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.tab === (tab === 'fund' ? 'funds' : tab)));
-  const pages = { funds: pageFunds, fund: pageFund, stock: pageStock, consensus: pageConsensus, research: arg ? pageReport : pageResearch, trade: pageTrade };
+  document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.tab === ({ fund: 'funds', stock: 'stocks' }[tab] || tab)));
+  const pages = { funds: pageFunds, fund: pageFund, stocks: pageStocks, stock: pageStock, consensus: pageConsensus, research: arg ? pageReport : pageResearch, trade: pageTrade };
   view.setAttribute('aria-busy', 'true');
+  // First load (or a page that failed): nothing to dim, so say that something is coming.
+  if (!view.firstElementChild || view.querySelector(':scope > .card.empty:only-child')) view.innerHTML = '<div class="loading" role="status"><i></i>불러오는 중…</div>';
   try { await (pages[tab] || pageFunds)(arg, sub); } catch (e) { if (e !== STALE && seq === state.navSeq) view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; }
-  finally { if (seq === state.navSeq) { view.removeAttribute('aria-busy'); rowKeys(view); } }
+  finally {
+    if (seq === state.navSeq) {
+      view.removeAttribute('aria-busy'); rowKeys(view);
+      // A new page starts at the top; a re-render of the same page (refresh finished, period changed) keeps its place.
+      const where = `${tab}/${arg || ''}`;
+      if (where !== state.where) { state.where = where; window.scrollTo(0, 0); }
+    }
+  }
 }
 window.addEventListener('hashchange', route);
 
@@ -833,6 +842,51 @@ function matrix(d) {
     }).join('')}</tr>`).join('')}</tbody></table>`;
 }
 
+// ───────────── stocks: every security the tracked funds hold, ranked ─────────────
+const STOCK_SORTS = [['holders', '보유 펀드 수'], ['net', '순매수 펀드 수'], ['new', '신규 편입'], ['exit', '전량 청산'], ['value', '합계 평가액'], ['conviction', '평균 비중']];
+const stocksView = { sort: 'holders', minHolders: 2, q: '' };
+async function pageStocks() {
+  const v = stocksView;
+  const d = await api(`/stocks?period=${state.period || ''}&sort=${v.sort}&minHolders=${v.minHolders}&q=${encodeURIComponent(v.q)}&limit=200`);
+  const first = !$('#stocks-table');
+  if (first) {
+    view.innerHTML = `
+      <div class="head"><div><h1>종목</h1><div class="sub" id="ssub"></div></div>
+        <div class="right">
+          <input type="search" id="sq" name="stock-filter" aria-label="티커 또는 종목명으로 거르기" placeholder="티커·종목명으로 거르기" autocomplete="off" spellcheck="false" value="${esc(v.q)}">
+          <label class="small muted">최소 보유 펀드 <select id="smin">${[1, 2, 3, 5, 8].map((n) => `<option value="${n}" ${n === v.minHolders ? 'selected' : ''}>${n}곳</option>`).join('')}</select></label>
+        </div></div>
+      <div class="card"><div class="pad toolbar"><div class="tabs" id="ssort" role="group" aria-label="정렬">${STOCK_SORTS.map(([k, l]) => `<button type="button" data-k="${k}">${l}</button>`).join('')}</div><span class="faint small" id="scount"></span></div>
+        <div class="table-wrap" style="max-height:calc(100vh - 260px)"><table id="stocks-table"></table></div></div>
+      <p class="note" style="margin-top:16px">매수·매도 펀드 수는 직전 분기에도 공시한 펀드만 셉니다(주식 수 1% 이상 변화). 평균 비중은 보유 펀드 포트폴리오에서 이 종목이 차지하는 비중의 평균, 최대 비중은 가장 크게 담은 펀드입니다.</p>`;
+    let t;
+    $('#sq').oninput = (e) => { clearTimeout(t); t = setTimeout(() => { v.q = e.target.value.trim(); pageStocks().catch(() => {}); }, 200); };
+    $('#smin').onchange = (e) => { v.minHolders = +e.target.value; pageStocks().catch(() => {}); };
+    view.querySelectorAll('#ssort button').forEach((b) => b.onclick = () => { v.sort = b.dataset.k; pageStocks().catch(() => {}); });
+  }
+  $('#ssub').textContent = `추적 중인 ${d.filers}개 펀드가 ${d.periodLabel} 분기 말에 보유한 주식 전체 · 여러 펀드가 함께 들고 있거나 이번 분기에 함께 움직인 종목을 찾습니다`;
+  view.querySelectorAll('#ssort button').forEach((b) => { b.classList.toggle('on', b.dataset.k === v.sort); b.setAttribute('aria-pressed', b.dataset.k === v.sort); });
+  $('#scount').textContent = `${fmtNum(d.matched)}종목${d.matched > d.rows.length ? ` 중 상위 ${d.rows.length}` : ''} · 전체 ${fmtNum(d.total)}종목`;
+  const n = d.filers;
+  $('#stocks-table').innerHTML = `<thead><tr><th class="r">#</th><th>종목</th><th>보유 펀드</th><th class="r">직전 분기 대비</th><th>${esc(d.periodLabel)} 매수 · 매도</th><th class="r">신규</th><th class="r">청산</th><th class="r">합계 평가액</th><th class="r">평균 비중</th><th>최대 비중 펀드</th><th>리서치</th></tr></thead>
+    <tbody>${d.rows.map((r, i) => {
+      const dh = r.holders - r.prevHolders;
+      const bar = `<span class="hbar" title="${r.holders}/${n}곳"><i style="width:${r.holders / Math.max(n, 1) * 100}%"></i></span>`;
+      return `<tr class="click" data-key="${esc(r.key)}">
+        <td class="r faint">${i + 1}</td>
+        <td>${tkLink(r)}<div class="nm" title="${esc(r.name)}">${esc(r.name)}</div></td>
+        <td><b class="num">${r.holders}</b><span class="faint">/${n}</span> ${bar}</td>
+        <td class="r">${dh ? signed(dh, 0, '') : '<span class="faint">–</span>'}</td>
+        <td><span class="split"><span class="pos num">${r.buyers || ''}</span><span class="bs"><i class="b" style="flex:${r.buyers}"></i><i class="s" style="flex:${r.sellers}"></i></span><span class="neg num">${r.sellers || ''}</span></span></td>
+        <td class="r">${r.newCount || '–'}</td><td class="r">${r.exitCount || '–'}</td>
+        <td class="r">${fmtUsd(r.value)}</td><td class="r">${fmtPct(r.avgWeight, 2)}</td>
+        <td class="small">${r.topHolder ? `${esc(r.topHolder)} <span class="faint mono">${fmtPct(r.maxWeight, 1)}</span>` : '–'}</td>
+        <td>${ratingTag(r.research)}</td></tr>`;
+    }).join('') || '<tr><td colspan="11" class="empty">조건에 맞는 종목이 없습니다</td></tr>'}</tbody>`;
+  $('#stocks-table').querySelectorAll('tr[data-key]').forEach((tr) => tr.onclick = (e) => { if (!e.target.closest('a')) location.hash = stockHref(tr.dataset.key); });
+  rowKeys($('#stocks-table'));
+}
+
 // ───────────── stock: one security across every tracked fund ─────────────
 let stockMetric = 'holders';
 async function pageStock(arg) {
@@ -948,7 +1002,7 @@ async function pageResearch() {
   $('#run').onclick = () => { const t = $('#tickers').value.split(/[\s,]+/).filter(Boolean); if (t.length) run(t, false); };
   $('#tickers').onkeydown = (e) => { if (e.key === 'Enter') $('#run').click(); };
   view.querySelectorAll('[data-cancel]').forEach((b) => b.onclick = guard(async () => { await api(`/research/${b.dataset.cancel}/cancel`, { method: 'POST' }); pageResearch(); }));
-  view.querySelectorAll('[data-del]').forEach((b) => b.onclick = guard(async () => { await api(`/research/${b.dataset.del}`, { method: 'DELETE' }); pageResearch(); }));
+  view.querySelectorAll('[data-del]').forEach((b) => b.onclick = guard(async () => { if (!confirm(`${b.closest('tr').querySelector('.tk').textContent} 리서치 보고서를 삭제할까요? 되돌릴 수 없습니다.`)) return; await api(`/research/${b.dataset.del}`, { method: 'DELETE' }); pageResearch(); }));
   view.querySelectorAll('[data-redo]').forEach((b) => b.onclick = () => { if (confirm(`${b.dataset.redo} 리서치를 새로 실행할까요? (API 비용 발생)`)) run([b.dataset.redo], true); });
   view.querySelectorAll('tr.click').forEach((tr) => tr.onclick = (e) => { if (!e.target.closest('button,a')) location.hash = `#/research/${tr.dataset.id}`; });
   // Poll while something is queued or running, but never wipe a ticker the user is typing.

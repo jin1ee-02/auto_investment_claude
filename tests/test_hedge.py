@@ -215,6 +215,17 @@ class AnalysisTest(Base):
         self.assertEqual(analysis.fund_summary('1', Q2)['positions'], 2)
         self.assertIsNone(analysis.fund_summary('nope', Q2))
 
+    def test_history_only_invalidation_keeps_the_fund_list_cached(self):
+        put('1', Q1, [('AAA', 100, 1000)])
+        put('1', Q2, [('AAA', 100, 1000)])
+        summary = analysis.fund_summary('1', Q2)
+        self.assertEqual(analysis.position_history('1', Q2)['positions']['AAA']['heldQuarters'], 2)
+        with db.tx() as c:                                   # the backfill finds an older quarter
+            sources._write_history(c, '1', '2025-12-31', 'old', [('AAA', 1000.0, 100.0)])
+        analysis.invalidate(history_only=True)
+        self.assertIs(analysis.fund_summary('1', Q2), summary)                     # untouched
+        self.assertEqual(analysis.position_history('1', Q2)['positions']['AAA']['heldQuarters'], 3)
+
     def test_change_action_threshold(self):
         self.assertEqual(analysis.change_action(100, 100.5, 1.0)[0], 'hold')    # under 1%: rebalancing
         action, change = analysis.change_action(100, 102, 1.0)
