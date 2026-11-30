@@ -386,3 +386,10 @@ a.tag:hover { border-color: #555; }
 .loading i { width: 14px; height: 14px; border: 2px solid var(--line-strong); border-top-color: var(--text-2); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 main[aria-busy]:has(> .loading) { opacity: 1; }
+@media (max-width: 680px) {
+  .top { position: relative; }
+  .top-right { order: 1; margin-left: auto; }
+  .gsearch { order: 2; width: 100%; max-width: none; flex: none; margin-bottom: 6px; }
+  .gsearch + .top-right { margin-left: auto; }
+  .head .right input[type=search] { width: 100%; }
+}

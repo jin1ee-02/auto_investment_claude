@@ -176,6 +176,8 @@ async function route() {
   const seq = ++state.navSeq;
   const [, tab = 'funds', arg, sub] = location.hash.split('/');
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.tab === ({ fund: 'funds', stock: 'stocks' }[tab] || tab)));
+  const navOn = $('#nav a.on'), nav = $('#nav');      // on a phone the tab strip scrolls: keep the current tab in view
+  if (navOn && nav.scrollWidth > nav.clientWidth) nav.scrollTo({ left: navOn.offsetLeft - nav.clientWidth / 2 + navOn.offsetWidth / 2 });
   const pages = { funds: pageFunds, fund: pageFund, stocks: pageStocks, stock: pageStock, consensus: pageConsensus, research: arg ? pageReport : pageResearch, trade: pageTrade };
   view.setAttribute('aria-busy', 'true');
   // First load (or a page that failed): nothing to dim, so say that something is coming.
