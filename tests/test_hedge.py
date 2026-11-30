@@ -336,6 +336,36 @@ class AnalysisTest(Base):
         self.assertAlmostEqual(h['breakeven'], t['breakeven'])
         self.assertAlmostEqual(h['plPct'], (25 / t['breakeven'] - 1) * 100)
 
+    def test_stock_view_across_funds(self):
+        q4 = '2025-12-31'
+        put('1', q4, [('AAA', 100, 1000), ('BBB', 10, 100)], name='Alpha Capital')
+        put('2', q4, [('AAA', 50, 500)])
+        put('1', Q1, [('AAA', 300, 6000), ('BBB', 10, 100)])              # price 10 -> 20, bought 200
+        put('2', Q1, [('AAA', 50, 1000)])
+        put('3', Q1, [('BBB', 5, 50)])
+        put('1', Q2, [('AAA', 150, 3750), ('BBB', 10, 100)])              # price 25, trimmed half
+        put('2', Q2, [('BBB', 1, 10)])                                    # sold out of AAA
+        put('3', Q2, [('AAA', 40, 1000), ('BBB', 5, 50)])                 # opened AAA
+        s = analysis.stock('AAA', Q2)
+        self.assertEqual((s['holderCount'], s['prevHolderCount'], s['filers']), (2, 2, 3))
+        self.assertEqual((s['buyers'], s['sellers'], s['newCount'], s['exitCount']), (1, 2, 1, 1))
+        by = {h['cik']: h for h in s['holders']}
+        self.assertEqual([by[c]['action'] for c in '123'], ['reduce', 'exit', 'new'])
+        self.assertEqual(by['1']['rank'], 1)
+        self.assertAlmostEqual(by['1']['breakeven'], (100 * 10 + 200 * 20) / 300)   # same as the fund's own view
+        self.assertAlmostEqual(by['1']['plPct'], (25 / by['1']['breakeven'] - 1) * 100)
+        self.assertEqual(by['1']['heldQuarters'], 3)
+        self.assertEqual([(h['label'], h['holders'], h['price']) for h in s['history']],
+                         [('2025 Q4', 2, 10), ('2026 Q1', 2, 20), ('2026 Q2', 2, 25)])
+        self.assertIsNone(analysis.stock('ZZZ', Q2))
+
+    def test_search_ranks_exact_ticker_first(self):
+        put('1', Q2, [('AAA', 1, 10), ('AAAB', 1, 10), ('XAAA', 1, 10)], name='Alpha Capital')
+        r = analysis.search('aaa', Q2)
+        self.assertEqual([s['key'] for s in r['stocks']], ['AAA', 'AAAB', 'XAAA'])   # exact, prefix, name match
+        self.assertEqual(analysis.search('alpha', Q2)['funds'][0]['cik'], '1')
+        self.assertEqual(analysis.search('  ', Q2), {'funds': [], 'stocks': []})
+
 
 class TradingTest(Base):
     def setUp(self):

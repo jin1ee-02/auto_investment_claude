@@ -1,7 +1,7 @@
 // Hedge Insight — single-page UI. No build step; plain ES modules + ECharts.
 const $ = (sel, root = document) => root.querySelector(sel);
 const view = $('#view');
-const state = { status: null, period: null, selection: [], charts: [], timer: null, picked: new Set(), tradeMode: 'paper' };
+const state = { navSeq: 0, status: null, period: null, selection: [], charts: [], timer: null, picked: new Set(), tradeMode: 'paper' };
 
 // ───────────── helpers ─────────────
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -25,19 +25,24 @@ const RATING = { Buy: '매수', Overweight: '비중확대', Hold: '보유', Unde
 const JOB = { queued: '대기', running: '진행 중', done: '완료', error: '오류', cancelled: '취소' };
 const fmtTime = (iso) => iso ? new Date(iso.includes('T') ? iso : iso.replace(' ', 'T') + 'Z').toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '–';
 
+// A page's GET that answers after the user has moved on is dropped, so a slow page never paints over the next one.
+const STALE = new Error('stale');
 async function api(path, opts = {}) {
+  const seq = state.navSeq;
   const init = { method: opts.method || 'GET', headers: {} };
   if (init.method !== 'GET') { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(opts.body ?? {}); }
   const res = await fetch('/api' + path, init);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || `요청 실패 (${res.status})`);
+  if (init.method === 'GET' && opts.stale !== false && seq !== state.navSeq) throw STALE;
   return data;
 }
 function toast(msg, ms = 3500) {
   const t = $('#toast'); t.textContent = msg; t.hidden = false;
   clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), ms);
 }
-const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message, 6000); } };
+window.addEventListener('unhandledrejection', (e) => { if (e.reason === STALE) e.preventDefault(); });
+const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { if (e !== STALE) toast(e.message, 6000); } };
 function modal(html) {
   const m = $('#modal'); modal.opener = document.activeElement;
   m.innerHTML = `<div class="box" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1">${html}</div>`; m.hidden = false;
@@ -89,7 +94,7 @@ const inkOn = (hex) => {
 
 // ───────────── shell ─────────────
 async function loadStatus() {
-  state.status = await api('/status');
+  state.status = await api('/status', { stale: false });
   state.selection = state.status.selection;
   if (!state.period || !state.status.periods.some((p) => p.period === state.period)) state.period = state.status.defaultPeriod;
   $('#period').innerHTML = state.status.periods.map((p) => `<option value="${p.period}" ${p.period === state.period ? 'selected' : ''}>${p.label}</option>`).join('');
@@ -125,14 +130,56 @@ const refreshSummary = () => {
 $('#period').onchange = (e) => { state.period = e.target.value; route(); };
 $('#refresh').onclick = guard(async () => { await api('/refresh', { method: 'POST' }); await loadStatus(); });
 
+// ── global search: tickers and funds from anywhere, "/" to focus ──
+const stockHref = (key) => `#/stock/${encodeURIComponent(key)}`;
+const tkLink = (p) => p?.key || p?.ticker ? `<a class="tk" href="${stockHref(p.key || p.ticker)}" title="${esc(p.name || '')} · 종목 상세">${esc(p.ticker || p.cusip || p.key)}</a>` : `<span class="tk">${esc(p?.cusip || '')}</span>`;
+(function globalSearch() {
+  const box = $('#gsearch'), input = $('#gq'), pop = $('#gpop');
+  let items = [], active = -1, t, seq = 0;
+  const close = () => { pop.hidden = true; box.setAttribute('aria-expanded', 'false'); active = -1; input.removeAttribute('aria-activedescendant'); };
+  const go = (href) => { close(); input.value = ''; input.blur(); location.hash = href; };
+  const mark = (i) => {
+    active = i;
+    pop.querySelectorAll('[role=option]').forEach((el, j) => el.setAttribute('aria-selected', j === i));
+    if (i >= 0) { input.setAttribute('aria-activedescendant', `gs-${i}`); pop.querySelector(`#gs-${i}`)?.scrollIntoView({ block: 'nearest' }); }
+  };
+  const render = (r, q) => {
+    items = [...r.stocks.map((s) => ({ href: stockHref(s.key), html: `<span class="tk">${esc(s.ticker || s.key)}</span><span class="nm">${esc(s.name)}</span><span class="meta">${s.holders ? `${s.holders}곳 보유` : `${esc(s.lastLabel)}까지`}</span>` })),
+      ...r.funds.map((f) => ({ href: `#/fund/${f.cik}`, html: `<span class="fn">${esc(f.name)}</span><span class="nm">${esc(f.manager || '')}</span><span class="meta">펀드</span>` }))];
+    pop.innerHTML = items.length ? items.map((x, i) => `<a role="option" id="gs-${i}" href="${x.href}" aria-selected="false">${x.html}</a>`).join('')
+      : `<div class="none">“${esc(q)}” 와 맞는 종목·펀드가 없습니다</div>`;
+    pop.querySelectorAll('a').forEach((a) => a.onmousedown = (e) => { e.preventDefault(); go(a.getAttribute('href')); });
+    pop.hidden = false; box.setAttribute('aria-expanded', 'true'); mark(items.length ? 0 : -1);
+  };
+  input.oninput = () => {
+    clearTimeout(t);
+    const q = input.value.trim();
+    if (!q) return close();
+    t = setTimeout(async () => { const n = ++seq; try { const r = await api(`/search?q=${encodeURIComponent(q)}`); if (n === seq && input.value.trim()) render(r, q); } catch { /* keep the last list */ } }, 120);
+  };
+  input.onkeydown = (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (items.length) mark((active + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length); }
+    else if (e.key === 'Enter') { e.preventDefault(); if (items[active]) go(items[active].href); else if (input.value.trim()) go(stockHref(input.value.trim().toUpperCase())); }
+    else if (e.key === 'Escape') { close(); input.blur(); }
+  };
+  input.onfocus = () => { if (input.value.trim() && items.length) { pop.hidden = false; box.setAttribute('aria-expanded', 'true'); } };
+  input.onblur = () => setTimeout(close, 100);
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || !$('#modal').hidden) return;
+    if (e.target.closest?.('input,textarea,select,[contenteditable]')) return;
+    e.preventDefault(); input.focus(); input.select();
+  });
+})();
+
 async function route() {
   clearTimeout(state.timer); disposeCharts();
+  const seq = ++state.navSeq;
   const [, tab = 'funds', arg, sub] = location.hash.split('/');
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.tab === (tab === 'fund' ? 'funds' : tab)));
-  const pages = { funds: pageFunds, fund: pageFund, consensus: pageConsensus, research: arg ? pageReport : pageResearch, trade: pageTrade };
+  const pages = { funds: pageFunds, fund: pageFund, stock: pageStock, consensus: pageConsensus, research: arg ? pageReport : pageResearch, trade: pageTrade };
   view.setAttribute('aria-busy', 'true');
-  try { await (pages[tab] || pageFunds)(arg, sub); } catch (e) { view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; }
-  finally { view.removeAttribute('aria-busy'); rowKeys(view); }
+  try { await (pages[tab] || pageFunds)(arg, sub); } catch (e) { if (e !== STALE && seq === state.navSeq) view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; }
+  finally { if (seq === state.navSeq) { view.removeAttribute('aria-busy'); rowKeys(view); } }
 }
 window.addEventListener('hashchange', route);
 
@@ -351,13 +398,13 @@ const FUND_VIEWS = {
     const moves = MOVES.map(([a, label]) => {
       const g = shares.filter((p) => p.action === a).sort((x, y) => Math.abs(y.tradeValue) - Math.abs(x.tradeValue));
       return `<section><h3>${label}<span>${g.length}</span></h3><div class="chips">${g.slice(0, 16).map((p) =>
-        `<span class="tag ${a}" title="${esc(p.name)} · 추정 매매액 ${fmtUsd(p.tradeValue)} · 비중 ${fmtPct(a === 'exit' ? p.prevWeight : p.weight, 2)}">${esc(p.ticker || p.cusip)}</span>`).join('') || '<span class="faint small">없음</span>'}
+        `<a class="tag ${a}" href="${stockHref(p.key)}" title="${esc(p.name)} · 추정 매매액 ${fmtUsd(p.tradeValue)} · 비중 ${fmtPct(a === 'exit' ? p.prevWeight : p.weight, 2)}">${esc(p.ticker || p.cusip)}</a>`).join('') || '<span class="faint small">없음</span>'}
         ${g.length > 16 ? `<span class="faint small">외 ${g.length - 16}개</span>` : ''}</div></section>`;
     }).join('');
     body.innerHTML = `<div class="charts">
       <div class="card"><div class="chart-head"><h2>상위 보유</h2>
         <div class="tabs" id="tcolor" role="group" aria-label="히트맵 색 기준">${Object.entries(TREE_MODES).map(([k, [l]]) => `<button type="button" data-k="${k}">${l}</button>`).join('')}</div>
-        <span class="scale" id="tscale"></span></div><div class="chart tall" id="treemap"></div><p class="faint small chart-foot" id="tnote"></p></div>
+        <span class="scale" id="tscale"></span></div><div class="chart tall" id="treemap"></div><p class="faint small chart-foot"><span id="tnote"></span> · 칸을 누르면 종목 상세</p></div>
       <div class="card pad moves">${d.hasPrev ? moves : '<p class="faint">직전 분기 공시가 없어 이번 분기 매매를 계산할 수 없습니다.</p>'}</div></div>`;
     const draw = () => {
       disposeCharts();
@@ -538,7 +585,7 @@ const FUND_VIEWS = {
         <th class="r">분기 주가</th><th class="r" title="주식 수가 늘어난 분기마다 분기 말 가격에 샀다고 본 평균 단가">추정 매입가</th><th class="r" title="${esc(d.periodLabel)} 분기 말 가격 기준">손익</th>
         <th class="r" title="연속 보유 분기 수. +는 기록된 첫 13F 분기부터 보유">보유</th><th title="${esc(span)}">비중 추이</th><th>리서치</th></tr></thead>
         <tbody>${shown.map((p, i) => `<tr class="${p.kind === '' ? 'click' : ''}" data-i="${i}" ${p.kind === '' ? 'aria-expanded="false" title="가격·매매 이력 펼치기"' : ''}>
-          <td><span class="tk">${esc(p.ticker || p.cusip)}</span>${p.kind ? ` <span class="tag">${p.kind}</span>` : ''}${p.split ? ` <span class="tag" title="주식 분할을 감지해 직전 주식 수를 보정했습니다">분할 ×${+p.split.toFixed(2)}</span>` : ''}</td>
+          <td>${tkLink(p)}${p.kind ? ` <span class="tag">${p.kind}</span>` : ''}${p.split ? ` <span class="tag" title="주식 분할을 감지해 직전 주식 수를 보정했습니다">분할 ×${+p.split.toFixed(2)}</span>` : ''}</td>
           <td><div class="nm" title="${esc(p.name)}">${esc(p.name)}</div></td>
           <td class="r"><span class="wbar" style="width:${p.weight / maxW * 60}px"></span>${fmtPct(p.weight, 2)}</td>
           <td class="r">${fmtUsd(p.value)}</td><td class="r">${fmtNum(p.shares)}</td>
@@ -629,7 +676,7 @@ const openTrack = guard(async (tr, p, d) => {
 function tradeTable(title, rows, cls) {
   return `<div class="card"><div class="pad"><h2><span class="${cls}">${cls === 'pos' ? '▲' : '▼'}</span> ${title} <span class="faint small">${rows.length}종목</span></h2></div>
     <div class="table-wrap" style="max-height:560px">${rows.length ? `<table><thead><tr><th>종목</th><th>변화</th><th class="r">주식 수 변화</th><th class="r">비중</th><th class="r">비중 변화</th><th class="r">추정 매매액</th><th class="r">분기 주가</th></tr></thead><tbody>
-    ${rows.slice(0, 40).map((p) => `<tr><td><span class="tk">${esc(p.ticker || p.cusip)}</span><div class="nm" title="${esc(p.name)}">${esc(p.name)}</div></td>
+    ${rows.slice(0, 40).map((p) => `<tr><td>${tkLink(p)}<div class="nm" title="${esc(p.name)}">${esc(p.name)}</div></td>
       <td><span class="tag ${p.action}">${ACTION[p.action]}</span></td><td class="r">${p.action === 'new' ? '<span class="pos">신규</span>' : signed(p.changePct)}</td>
       <td class="r">${fmtPct(p.action === 'exit' ? p.prevWeight : p.weight, 2)}</td><td class="r">${signed(p.weightDelta, 2, '%p')}</td>
       <td class="r">${usdSigned(p.tradeValue)}</td><td class="r">${signed(p.hist?.quarterPricePct)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">없음</div>'}</div></div>`;
@@ -675,7 +722,7 @@ function drawTreemap(longs, d) {
     const m = treeMetric(p, d);
     return { name: (p.ticker || p.name) + (p.kind ? ` ${p.kind}` : ''), value: p.value, p, t: m.text, itemStyle: { color: m.color }, label: label(inkOn(m.color)) };
   });
-  chart($('#treemap'), {
+  const tm = chart($('#treemap'), {
     tooltip: tip({
       formatter: ({ data: { p } }) => `<b>${esc(p.ticker || p.cusip)}</b>${p.kind ? ` ${p.kind}` : ''} · ${esc(p.name)}<br>비중 ${fmtPct(p.weight, 2)} · ${fmtUsd(p.value)}<br>` +
         (d.hasPrev ? `${ACTION[p.action]}${p.action === 'new' || p.changePct == null ? '' : ` ${p.changePct > 0 ? '+' : ''}${p.changePct.toFixed(1)}% (주식 수)`} · 직전 비중 ${fmtPct(p.prevWeight, 2)}` : '직전 분기 공시 없음') +
@@ -687,6 +734,7 @@ function drawTreemap(longs, d) {
       emphasis: { itemStyle: { borderColor: css('--text'), borderWidth: 2 } },
     }],
   });
+  tm.on('click', ({ data }) => { if (data?.p?.kind === '') location.hash = stockHref(data.p.key); });
 }
 function drawDonut(longs) {
   const top = longs.slice(0, 7);
@@ -763,7 +811,7 @@ function consTable(rows, side, n) {
       const dotHtml = Array.from({ length: Math.min(n, 12) }, (_, i) => `<i class="${i < count ? (side === 'buy' ? 'b' : 's') : ''}"></i>`).join('');
       return `<tr class="click" data-key="${esc(r.key)}" aria-expanded="false" title="펀드별 내역 펼치기">
         <td>${r.researchable ? `<input type="checkbox" data-pick="${esc(r.ticker)}" aria-label="${esc(r.ticker)} 리서치 대상에 포함">` : ''}</td>
-        <td><span class="tk">${esc(r.ticker || r.cusip)}</span><div class="nm" title="${esc(r.name)}">${esc(r.name)}</div></td>
+        <td>${tkLink(r)}<div class="nm" title="${esc(r.name)}">${esc(r.name)}</div></td>
         <td><b class="num">${count}</b><span class="faint">/${n}</span> <span class="dots">${dotHtml}</span>${other ? `<div class="faint small">반대로 ${side === 'buy' ? '매도' : '매수'} ${other}곳</div>` : ''}</td>
         <td class="r">${(side === 'buy' ? r.newCount : r.exitCount) || '–'}</td>
         <td class="r">${signed(side === 'buy' ? r.buyWeightDelta : r.sellWeightDelta, 2, '%p')}</td>
@@ -777,12 +825,97 @@ function matrix(d) {
   const mark = { new: 'N', add: '+', reduce: '−', exit: 'X', hold: '·' };
   const color = { new: css('--up'), add: mix(css('--neutral'), css('--up'), 0.6), reduce: mix(css('--neutral'), css('--down'), 0.6), exit: css('--down'), hold: css('--neutral') };
   return `<table class="matrix" style="width:auto"><thead><tr><th></th>${d.funds.map((f) => `<th class="col"><div title="${esc(f.name)}">${esc(f.name)}</div></th>`).join('')}</tr></thead><tbody>
-    ${rows.map((r) => `<tr><td class="lab">${esc(r.ticker || r.name)}</td>${d.funds.map((f) => {
+    ${rows.map((r) => `<tr><td class="lab"><a href="${stockHref(r.key)}">${esc(r.ticker || r.name)}</a></td>${d.funds.map((f) => {
       const x = r.funds.find((y) => y.cik === f.cik);
       if (!x) return '<td class="cell" style="background:transparent"></td>';
       const c = color[x.action];
       return `<td class="cell" style="background:${c};color:${inkOn(c)}" title="${esc(f.name)} · ${ACTION[x.action]}${x.changePct != null && x.action !== 'exit' ? ` ${x.changePct > 0 ? '+' : ''}${x.changePct.toFixed(0)}%` : ''} · 비중 ${x.weight.toFixed(2)}%">${mark[x.action]}</td>`;
     }).join('')}</tr>`).join('')}</tbody></table>`;
+}
+
+// ───────────── stock: one security across every tracked fund ─────────────
+let stockMetric = 'holders';
+async function pageStock(arg) {
+  const key = decodeURIComponent(arg || '');
+  const s = await api(`/stocks/${encodeURIComponent(key)}?period=${state.period || ''}`);
+  const label = s.ticker || s.key;
+  const otherPeriod = s.period !== state.period;
+  const held = s.holders.filter((h) => h.value > 0);
+  const holdersDelta = s.holderCount - s.prevHolderCount;
+  view.innerHTML = `
+    <div class="head">
+      <div><a class="faint small" href="#" id="back">← 뒤로</a>
+        <h1><span class="mono">${esc(label)}</span> ${ratingTag(s.research)}</h1>
+        <div class="sub">${esc(s.name)}${s.cls ? ` · ${esc(s.cls)}` : ''} · CUSIP <span class="mono">${esc(s.cusip || '–')}</span> · ${esc(s.periodLabel)} 13F 기준${otherPeriod ? ` <span class="tag">선택한 분기에 보유한 펀드가 없어 ${esc(s.periodLabel)} 를 표시</span>` : ''}</div></div>
+      <div class="right">
+        <select id="speriod" aria-label="분기">${s.periods.map((p) => `<option value="${p.period}" ${p.period === s.period ? 'selected' : ''}>${p.label}</option>`).join('')}</select>
+        ${s.ticker ? `<a class="btn" href="https://finance.yahoo.com/quote/${encodeURIComponent(s.ticker.replace('.', '-'))}" target="_blank" rel="noopener noreferrer">Yahoo Finance ↗</a>` : ''}
+        ${s.researchable ? `<button class="btn primary" id="sresearch">${s.research?.status === 'done' ? '리서치 다시' : 'TradingAgents 리서치'}</button>` : ''}
+      </div>
+    </div>
+    <div class="tiles">
+      <div class="card tile"><span>보유 펀드</span><b>${s.holderCount}<small class="of"> / ${s.filers}</small></b><small>${esc(s.prevLabel)} ${s.prevHolderCount}곳 → ${holdersDelta ? signed(holdersDelta, 0, '곳') : '변화 없음'}</small></div>
+      <div class="card tile"><span>${esc(s.periodLabel)} 매수 · 매도 펀드</span><b><span class="pos">${s.buyers}</span> · <span class="neg">${s.sellers}</span></b><small>신규 ${s.newCount} · 청산 ${s.exitCount}</small></div>
+      <div class="card tile"><span>추적 펀드 합계 평가액</span><b>${fmtUsd(s.totalValue)}</b><small>추정 순매매 ${usdSigned(s.netTrade)}</small></div>
+      <div class="card tile"><span>분기 말 가격 (추정)</span><b>${s.price ? fmtMoney(s.price) : '–'}</b><small>${s.quarterPricePct != null ? `분기 ${signed(s.quarterPricePct)}` : '직전 분기 가격 없음'}</small></div>
+    </div>
+    <div class="card" style="margin-bottom:16px"><div class="chart-head"><h2>보유 추이</h2>
+      <div class="tabs" id="smetric" role="group" aria-label="막대 기준">${[['holders', '보유 펀드 수'], ['shares', '합계 주식 수'], ['value', '합계 평가액']].map(([k, l]) => `<button type="button" data-k="${k}">${l}</button>`).join('')}</div>
+      <span class="faint small">선 = 분기 말 가격 (13F 평가액÷주식 수, 분할 보정) · ${s.history.length ? `${esc(s.history[0].label)}부터` : ''}</span></div>
+      <div class="chart" id="shist"></div>
+      <p class="faint small chart-foot">추적 중인 펀드 기준입니다. 펀드마다 13F 기록이 시작된 시점이 달라 앞쪽 분기일수록 집계 대상 펀드가 적습니다(툴팁의 "공시 펀드").</p></div>
+    <div class="card"><div class="pad" style="display:flex;gap:12px;align-items:baseline;flex-wrap:wrap"><h2>보유 펀드</h2><span class="faint small">${held.length}곳 보유${s.exitCount ? ` · ${s.exitCount}곳 청산` : ''} · 행을 누르면 그 펀드의 보유 내역으로 이동</span></div>
+      <div class="table-wrap"><table><thead><tr><th>펀드</th><th>변화</th><th class="r">비중</th><th class="r" title="그 펀드의 주식 포지션 중 평가액 순위">펀드 내 순위</th><th class="r">평가액</th><th class="r">주식 수</th><th class="r">주식 수 변화</th><th class="r">비중 변화</th><th class="r">추정 매매액</th>
+        <th class="r" title="연속 보유 분기 수. +는 기록된 첫 13F 분기부터 보유">보유</th><th class="r" title="주식 수가 늘어난 분기마다 분기 말 가격에 샀다고 본 평균 단가">추정 매입가</th><th class="r">손익</th></tr></thead><tbody>
+      ${s.holders.map((h) => `<tr class="click" data-cik="${h.cik}" title="${esc(h.fund)} 보유 내역 열기">
+        <td><a href="#/fund/${h.cik}/all"><b>${esc(h.fund)}</b></a><div class="nm">${esc(h.manager || '')}</div></td>
+        <td><span class="tag ${h.action}">${ACTION[h.action]}</span></td>
+        <td class="r">${h.value ? fmtPct(h.weight, 2) : `<span class="faint">${fmtPct(h.prevWeight, 2)}</span>`}</td>
+        <td class="r">${h.rank ? `${h.rank}위` : '–'}</td>
+        <td class="r">${h.value ? fmtUsd(h.value) : '–'}</td><td class="r">${h.shares ? fmtNum(h.shares) : '–'}</td>
+        <td class="r">${h.action === 'new' ? '<span class="pos">신규</span>' : signed(h.changePct)}</td>
+        <td class="r">${signed(h.weightDelta, 2, '%p')}</td><td class="r">${usdSigned(h.tradeValue || null)}</td>
+        <td class="r small" ${h.firstLabel ? `title="${esc(h.firstLabel)}부터"` : ''}>${heldLabel(h) || '–'}</td>
+        <td class="r">${basisHtml(h)}</td><td class="r">${signed(h.plPct)}</td></tr>`).join('') || '<tr><td colspan="12" class="empty">보유한 펀드가 없습니다</td></tr>'}
+      </tbody></table></div></div>
+    <p class="note" style="margin-top:16px">가격과 매입가는 추적 펀드들이 보고한 13F 평가액÷주식 수로 역산한 분기 말 추정치입니다(분할 보정, 배당 제외). 실제 체결가가 아닙니다.</p>`;
+  $('#back').onclick = (e) => { e.preventDefault(); history.length > 1 ? history.back() : (location.hash = '#/funds'); };
+  $('#speriod').onchange = (e) => { state.period = e.target.value; $('#period').value = state.period; route(); };
+  view.querySelectorAll('tr[data-cik]').forEach((tr) => tr.onclick = (e) => { if (!e.target.closest('a')) location.hash = `#/fund/${tr.dataset.cik}/all`; });
+  if ($('#sresearch')) $('#sresearch').onclick = guard(async () => {
+    const force = s.research?.status === 'done';
+    if (force && !confirm(`${s.ticker} 리서치를 새로 실행할까요? (API 비용 발생)`)) return;
+    const context = { period: s.periodLabel, buyCount: s.buyers, sellCount: s.sellers, newCount: s.newCount, exitCount: s.exitCount, fundCount: s.filers, name: s.name };
+    const r = await api('/research', { method: 'POST', body: { tickers: [s.ticker], context: { [s.ticker]: context }, force } });
+    toast(r.queued.length ? `${s.ticker} 리서치 대기열에 추가했습니다` : [...r.reused, ...r.rejected].map((x) => `${x.ticker}: ${x.reason}`).join(' · '));
+    route();
+  });
+  const draw = () => {
+    disposeCharts();
+    view.querySelectorAll('#smetric button').forEach((b) => { b.classList.toggle('on', b.dataset.k === stockMetric); b.setAttribute('aria-pressed', b.dataset.k === stockMetric); });
+    stockChart($('#shist'), s);
+  };
+  view.querySelectorAll('#smetric button').forEach((b) => b.onclick = () => { stockMetric = b.dataset.k; draw(); });
+  draw();
+}
+function stockChart(el, s) {
+  const h = s.history;
+  if (!h.length) { el.outerHTML = '<div class="empty">기록이 없습니다</div>'; return; }
+  const M = { holders: ['보유 펀드 수', (x) => x.holders, (v) => `${v}곳`], shares: ['합계 주식 수', (x) => x.shares, (v) => fmtUsd(v).replace('$', '')], value: ['합계 평가액', (x) => x.value, fmtUsd] };
+  const [name, get, fmt] = M[stockMetric];
+  const cur = h.findIndex((x) => x.period === s.period);
+  chart(el, {
+    grid: { left: 64, right: 56, top: 36, bottom: 56 }, legend: legend({ data: [name, '분기 말 가격'] }),
+    tooltip: tip({ trigger: 'axis', formatter: (ps) => { const x = h[ps[0].dataIndex]; return `<b>${x.label}</b><br>보유 ${x.holders}곳${x.filers ? ` / 공시 펀드 ${x.filers}곳` : ''}<br>합계 ${fmtUsd(x.value)} · ${fmtUsd(x.shares).replace('$', '')}주<br>가격 ${x.price ? fmtMoney(x.price) : '–'}`; } }),
+    xAxis: { type: 'category', data: h.map((x) => x.label), ...axis({ splitLine: { show: false } }) },
+    yAxis: [{ type: 'value', ...axis(), axisLabel: { color: css('--text-3'), fontSize: 11, formatter: (v) => stockMetric === 'holders' ? v : fmt(v) }, minInterval: stockMetric === 'holders' ? 1 : 0 },
+      valueAxis((v) => '$' + fmtNum(v), { scale: true, splitLine: { show: false }, position: 'right' })],
+    dataZoom: h.length > 16 ? [{ type: 'slider', height: 18, bottom: 8, startValue: Math.max(0, h.length - 24), borderColor: css('--line'), fillerColor: 'rgba(237,237,237,.08)', textStyle: { color: css('--text-3') }, dataBackground: { lineStyle: { color: css('--line-strong') }, areaStyle: { color: css('--surface-2') } } }] : [],
+    series: [
+      { name, type: 'bar', barMaxWidth: 22, itemStyle: { color: css('--s-other') }, data: h.map((x, i) => ({ value: get(x), itemStyle: { color: i === cur ? css('--text-2') : css('--s-other'), borderRadius: [2, 2, 0, 0] } })) },
+      { name: '분기 말 가격', type: 'line', yAxisIndex: 1, data: h.map((x) => x.price), symbol: 'none', connectNulls: true, lineStyle: { color: css('--text'), width: 2 }, itemStyle: { color: css('--text') } },
+    ],
+  });
 }
 
 // ───────────── 3. research ─────────────
@@ -836,7 +969,7 @@ async function pageReport(id) {
   let cur = tabs[0]?.[0];
   view.innerHTML = `
     <div class="head"><div><a class="faint small" href="#/research">← 리서치 목록</a><h1>${esc(j.ticker)} ${j.rating ? `<span class="tag ${j.rating}" style="font-size:14px;vertical-align:middle">${RATING[j.rating]} · ${j.rating}</span>` : ''}</h1>
-      <div class="sub">분석 기준일 ${esc(j.trade_date)} · ${esc(j.provider)} / ${esc(j.deep_model)} · 완료 ${fmtTime(j.finished_at)}${j.context ? ` · 13F: ${esc(j.context.period)} ${j.context.fundCount}곳 중 매수 ${j.context.buyCount} / 매도 ${j.context.sellCount}` : ''}</div></div></div>
+      <div class="sub"><a href="${stockHref(j.ticker)}" style="text-decoration:underline">종목 상세</a> · 분석 기준일 ${esc(j.trade_date)} · ${esc(j.provider)} / ${esc(j.deep_model)} · 완료 ${fmtTime(j.finished_at)}${j.context ? ` · 13F: ${esc(j.context.period)} ${j.context.fundCount}곳 중 매수 ${j.context.buyCount} / 매도 ${j.context.sellCount}` : ''}</div></div></div>
     ${j.error ? `<div class="note warn" style="margin-bottom:12px;white-space:pre-wrap">${esc(j.error)}</div>` : ''}
     ${tabs.length ? `<div class="card"><div class="pad"><div class="tabs" id="rtabs"></div></div><div class="pad report" id="report"></div></div>` : '<div class="card empty">보고서가 없습니다</div>'}
     <p class="note" style="margin-top:12px">AI 가 작성한 리서치이며 투자 권유가 아닙니다. 등급은 수익을 보장하지 않습니다.</p>`;
@@ -857,7 +990,7 @@ async function pageTrade() {
   view.querySelectorAll('.seg button').forEach((b) => b.onclick = () => { state.tradeMode = b.dataset.m; pageTrade(); });
   let p;
   try { p = await api(`/plan?mode=${state.tradeMode}`); }
-  catch (e) { $('#trade').innerHTML = `<div class="card empty"><p>${esc(e.message)}</p>${live ? '<p class="small muted">토스 연결 없이도 모의투자는 사용할 수 있습니다.</p>' : ''}</div>`; return; }
+  catch (e) { if (e === STALE) throw e; $('#trade').innerHTML = `<div class="card empty"><p>${esc(e.message)}</p>${live ? '<p class="small muted">토스 연결 없이도 모의투자는 사용할 수 있습니다.</p>' : ''}</div>`; return; }
   const a = p.account, s = p.settings, hist = (await api('/orders')).orders.filter((o) => o.mode === state.tradeMode);
   const marks = Object.fromEntries([...p.orders, ...p.skipped].map((o) => [o.symbol, o]));
   $('#trade').innerHTML = `
@@ -882,7 +1015,7 @@ async function pageTrade() {
           <button class="btn ${live ? 'danger' : 'primary'}" id="exec" style="margin-left:auto" ${p.orders.length && (!live || p.liveEnabled) ? '' : 'disabled'}>${live ? '토스로 실주문 전송' : '모의 주문 체결'}</button></div>
       </div>
       <div class="card"><div class="pad"><h2>보유 종목</h2></div><div class="table-wrap"><table><thead><tr><th>종목</th><th class="r">수량</th><th class="r">평가액</th><th class="r">수익률</th><th>등급</th></tr></thead><tbody>
-        ${a.positions.map((x) => `<tr><td class="tk">${esc(x.symbol)}<div class="nm">${esc(x.name)}</div></td><td class="r">${+x.quantity.toFixed(4)}</td><td class="r">${x.value == null ? '–' : fmtMoney(x.value)}<div class="faint small">${x.weight == null ? '' : fmtPct(x.weight)}</div></td><td class="r">${signed(x.pnlPct)}</td>
+        ${a.positions.map((x) => `<tr><td>${tkLink({ key: x.symbol, ticker: x.symbol, name: x.name })}<div class="nm">${esc(x.name)}</div></td><td class="r">${+x.quantity.toFixed(4)}</td><td class="r">${x.value == null ? '–' : fmtMoney(x.value)}<div class="faint small">${x.weight == null ? '' : fmtPct(x.weight)}</div></td><td class="r">${signed(x.pnlPct)}</td>
           <td>${marks[x.symbol] ? `<a class="tag ${marks[x.symbol].rating}" href="#/research/${marks[x.symbol].researchId}">${RATING[marks[x.symbol].rating]}</a>` : '<span class="faint small">리서치 없음</span>'}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">보유 종목이 없습니다</td></tr>'}
         </tbody></table></div>
         ${p.unresearched.length ? `<div class="pad"><button class="btn" id="rsh">리서치 없는 보유 ${p.unresearched.length}종목 리서치하기</button><div class="faint small" style="margin-top:6px">보유 종목도 리서치해야 "나쁜 평가면 매도" 규칙이 적용됩니다.</div></div>` : ''}

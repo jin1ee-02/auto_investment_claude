@@ -315,6 +315,30 @@ def consensus(period: str | None = None, minChange: float = 5.0, limit: int = 15
     return {**result, 'buys': buys[:limit], 'sells': sells[:limit], 'buyTotal': len(buys), 'sellTotal': len(sells)}
 
 
+# ───────────────────────────── API: stocks ─────────────────────────────
+
+@app.get('/api/search')
+def search(q: str = ''):
+    return analysis.search(q[:60], resolve_period(None))
+
+
+@app.get('/api/stocks/{key}')
+def stock(key: str, period: str | None = None):
+    period = resolve_period(period)
+    found = analysis.stock(key, period) if period else None
+    if not found:
+        # A key held only in other quarters: show the newest quarter that has it.
+        last = db.one("SELECT MAX(period) p FROM holdings WHERE key=? AND kind=''", (key,))
+        if last and last['p'] and last['p'] != period:
+            found = analysis.stock(key, last['p'])
+    if not found:
+        raise HTTPException(404, f'{key}: 추적 중인 펀드의 13F 에 없는 종목입니다')
+    marks = research.latest_marks()
+    return {**found, 'research': marks.get(found['ticker']) if found['ticker'] else None,
+            'researchable': research.is_us_ticker(found['ticker']),
+            'periods': [{'period': p, 'label': sources.period_label(p)} for p in analysis.periods()]}
+
+
 # ───────────────────────────── API: research ─────────────────────────────
 
 @app.get('/api/research')

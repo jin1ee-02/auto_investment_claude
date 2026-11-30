@@ -349,3 +349,27 @@ tr.cur td { background: var(--surface-2); }
   .head h1 { font-size: 26px; }
   .sticky-bar { flex-wrap: wrap; padding: 12px 16px; }
 }
+
+/* ── global search in the header ── */
+.gsearch { position: relative; display: flex; align-items: center; width: min(320px, 28vw); height: 34px; margin-left: auto; padding: 0 8px 0 10px; border: 1px solid var(--line-strong); border-radius: var(--r-ctl); background: var(--bg); transition: border-color .15s; }
+.gsearch:hover, .gsearch:focus-within { border-color: #555; }
+.gsearch svg { flex: none; width: 14px; height: 14px; fill: none; stroke: var(--text-3); stroke-width: 1.6; stroke-linecap: round; }
+.gsearch input { flex: 1; min-width: 0; height: 100%; padding: 0 8px; border: 0; background: none; font-size: 13px; outline: 0; }
+.gsearch kbd { flex: none; padding: 0 6px; border: 1px solid var(--line-strong); border-radius: 4px; font-family: var(--mono); font-size: 11px; line-height: 18px; color: var(--text-3); }
+.gsearch:focus-within kbd { display: none; }
+.gsearch + .top-right { margin-left: 0; }
+.gpop { position: absolute; top: calc(100% + 6px); left: 0; right: 0; min-width: 340px; max-height: 60vh; overflow: auto; padding: 4px; background: var(--surface-2); border-radius: var(--r-box); box-shadow: var(--shadow-pop); z-index: 30; }
+.gpop[hidden] { display: none; }
+.gpop a { display: grid; grid-template-columns: 72px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 4px; font-size: 13px; }
+.gpop a[aria-selected=true] { background: var(--surface-3); }
+.gpop .fn { grid-column: 1 / 3; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gpop .fn + .nm { display: none; }
+.gpop .nm { max-width: none; }
+.gpop .meta { font-size: 11px; color: var(--text-3); white-space: nowrap; }
+.gpop .none { padding: 10px; font-size: 12px; color: var(--text-3); }
+.tile b small.of { font-size: 14px; color: var(--text-3); margin: 0; display: inline; letter-spacing: 0; }
+a.tag { cursor: pointer; transition: border-color .15s; }
+a.tag:hover { border-color: #555; }
+.matrix td.lab a:hover { text-decoration: underline; text-underline-offset: 3px; }
+@media (max-width: 1080px) { .gsearch { width: auto; flex: 1; max-width: 360px; } }
+@media (max-width: 680px) { .gsearch kbd { display: none; } .gpop { min-width: 0; } }
