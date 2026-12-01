@@ -20,6 +20,14 @@ const fmtMoney = (v) => v == null ? '–' : '$' + v.toLocaleString('en-US', { mi
 const fmtNum = (v) => v == null ? '–' : Math.round(v).toLocaleString('en-US');
 const fmtPct = (v, d = 1) => v == null ? '–' : `${v.toFixed(d)}%`;
 const signed = (v, d = 1, unit = '%') => v == null ? '–' : `<span class="${v > 0 ? 'pos' : v < 0 ? 'neg' : ''}">${v > 0 ? '+' : ''}${v.toFixed(d)}${unit}</span>`;
+// Options as the 13F reports them: notional (underlying shares × price), never added to the stock book.
+const optNotional = (x) => (x?.callValue || 0) + (x?.putValue || 0);
+const optLabel = (x) => {
+  const c = x?.callValue || 0, p = x?.putValue || 0;
+  return [c && `콜 ${fmtUsd(c)}`, p && `풋 ${fmtUsd(p)}`].filter(Boolean).join(' · ');
+};
+const optRatio = (x) => x?.totalValue ? optNotional(x) / x.totalValue : null;
+const OPT_TIP = '13F 는 옵션을 기초 주식의 명목가(주식 수 × 주가)로 신고하고 행사가·만기·실제 프리미엄은 공개하지 않습니다. 그래서 평가액과 비중은 주식만으로 계산하고 옵션은 따로 표시합니다.';
 const ACTION = { new: '신규', add: '확대', reduce: '축소', exit: '청산', hold: '유지' };
 const RATING = { Buy: '매수', Overweight: '비중확대', Hold: '보유', Underweight: '비중축소', Sell: '매도' };
 const JOB = { queued: '대기', running: '진행 중', done: '완료', error: '오류', cancelled: '취소' };
@@ -231,14 +239,14 @@ async function pageFunds() {
       </div>
       <dl class="figures">
         <div><dt>추적 중인 기관</dt><dd>${data.funds.length}</dd></div>
-        <div><dt>13F 평가액 합계</dt><dd>${fmtUsd(data.funds.reduce((s, f) => s + (f.totalValue || 0), 0))}</dd></div>
+        <div><dt>13F 주식 평가액 합계</dt><dd>${fmtUsd(data.funds.reduce((s, f) => s + (f.totalValue || 0), 0))}</dd></div>
         <div><dt>공통 매매 분석에 포함</dt><dd id="seln">${state.selection.length}</dd></div>
         ${data.newest ? `<div><dt>최신 공시 분기</dt><dd>${esc(data.newest.label)} <small>${data.newest.filed}/${data.funds.length}곳 제출</small></dd></div>` : ''}
       </dl>
     </div>
     ${data.recent.length ? `<div class="card recent"><h3>최근 13F 공시</h3>${data.recent.map((r) => `<a class="chip" href="#/fund/${r.cik}"><b>${esc(r.name)}</b> ${esc(r.label)} · ${esc(r.filedAt)}</a>`).join('')}</div>` : ''}
     <div class="card ledger">
-      <div class="ledger-head"><span></span><span>운용사</span><span class="n">13F 평가액</span><span class="n">종목 수</span><span class="n">분기 · 누적 수익률</span><span class="wide">상위 5개 비중</span><span class="wide n">이번 분기 매매</span></div>
+      <div class="ledger-head"><span></span><span>운용사</span><span class="n">주식 평가액</span><span class="n">종목 수</span><span class="n">분기 · 누적 수익률</span><span class="wide">상위 5개 비중</span><span class="wide n">이번 분기 매매</span></div>
       ${funds.map(fundCard).join('')}</div>
     <p class="note" style="margin-top:16px">추정 분기 수익률은 <b>직전 분기 말 주식 보유분을 그대로 들고 있었을 때</b>의 수익률입니다(13F 평가액÷주식 수로 역산한 분기 말 가격 기준).
     분기 중 매매·공매도·옵션·현금은 반영되지 않으므로 펀드의 실제 성과가 아닙니다. 목록은 편집된 유명 펀드 목록이며 순위가 아닙니다.</p>`;
@@ -268,7 +276,7 @@ function fundCard(f) {
   return `<div class="fund ${sel ? 'sel' : ''}">${box}
     <div class="fund-id"><a class="fund-name" href="#/fund/${f.cik}">${esc(f.name)}</a>
       <div class="fund-meta">${esc([f.manager, f.style].filter(Boolean).join(' · '))}</div>${latestLine(f)}</div>
-    <div class="n"><span class="lbl">13F 평가액</span>${fmtUsd(f.totalValue)}</div>
+    <div class="n"><span class="lbl">주식 평가액</span>${fmtUsd(f.totalValue)}${optRatio(f) >= 0.05 ? `<div class="opt" title="${esc(`옵션 명목가 ${optLabel(f)} · ${OPT_TIP}`)}">옵션 ×${optRatio(f).toFixed(optRatio(f) >= 10 ? 0 : 1)}</div>` : ''}</div>
     <div class="n"><span class="lbl">종목 수</span>${fmtNum(f.positions)}</div>
     <div class="n"><span class="lbl">분기 · 누적 수익률</span>${f.copyReturn ? signed(f.copyReturn.returnPct) : '–'}${trackLine(f.track)}</div>
     <div class="alloc"><div class="minibar">${bar}</div>
@@ -364,7 +372,8 @@ async function pageFund(cik, tab, period) {
       </div>
     </div>
     <div class="tiles">
-      <div class="card tile"><span>13F 평가액</span><b>${fmtUsd(s.totalValue)}</b><small>${aumChange == null ? '직전 분기 공시 없음' : `직전 분기 대비 ${signed(aumChange)}`}</small></div>
+      <div class="card tile"><span>주식 평가액</span><b>${fmtUsd(s.totalValue)}</b><small>${aumChange == null ? '직전 분기 공시 없음' : `직전 분기 대비 ${signed(aumChange)}`}</small></div>
+      ${optNotional(s) ? `<div class="card tile" title="${esc(OPT_TIP)}"><span>옵션 명목가</span><b>${fmtUsd(optNotional(s))}</b><small>${optRatio(s) == null ? '' : `주식의 ${optRatio(s).toFixed(1)}배 · `}${optLabel(s)}</small></div>` : ''}
       <div class="card tile"><span>종목 수</span><b>${fmtNum(s.positions)}</b><small>${d.hasPrev ? `신규 ${s.counts.new} · 청산 ${s.counts.exit}` : '직전 분기 공시 없음'}</small></div>
       <div class="card tile"><span>${esc(d.periodLabel)} 추정 수익률</span><b>${q.returnPct != null ? signed(q.returnPct) : '–'}</b><small>${q.benchPct != null ? `S&amp;P 500 ${signed(q.benchPct)}` : '계산 불가'}</small></div>
       <div class="card tile"><span>누적 추정 수익률${c.n ? ` · ${c.n}분기` : ''}</span><b>${c.cum != null ? signed(c.cum) : '–'}</b><small>${c.cum == null ? '연속 두 분기 이상 필요' : c.annual != null ? `연 ${signed(c.annual)} · S&amp;P 500 연 ${signed(c.benchAnnual)}` : `S&amp;P 500 ${signed(c.bench)}`}</small></div>
@@ -405,8 +414,9 @@ const TREE_MODES = {
 };
 const FUND_VIEWS = {
   top(body, d) {
-    const longs = d.positions.filter((p) => p.value > 0);
+    const longs = d.positions.filter((p) => p.kind === '' && p.value > 0);    // options are notional: not sized against shares
     const shares = d.positions.filter((p) => p.kind === '');
+    const nopt = d.positions.filter((p) => (p.kind === 'CALL' || p.kind === 'PUT') && p.value > 0).length;
     const moves = MOVES.map(([a, label]) => {
       const g = shares.filter((p) => p.action === a).sort((x, y) => Math.abs(y.tradeValue) - Math.abs(x.tradeValue));
       return `<section><h3>${label}<span>${g.length}</span></h3><div class="chips">${g.slice(0, 16).map((p) =>
@@ -422,7 +432,7 @@ const FUND_VIEWS = {
       disposeCharts();
       body.querySelectorAll('#tcolor button').forEach((b) => { b.classList.toggle('on', b.dataset.k === treeColor); b.setAttribute('aria-pressed', b.dataset.k === treeColor); });
       $('#tscale').innerHTML = TREE_MODES[treeColor][1];
-      $('#tnote').textContent = `크기 = 비중 · ${TREE_MODES[treeColor][2]}`;
+      $('#tnote').textContent = `크기 = 주식 평가액 중 비중 · ${TREE_MODES[treeColor][2]}${nopt ? ` · 옵션 ${nopt}건은 제외 (전체 보유 내역의 옵션 필터)` : ''}`;
       drawTreemap(longs, d);
     };
     body.querySelectorAll('#tcolor button').forEach((b) => b.onclick = () => { treeColor = b.dataset.k; draw(); });
@@ -462,8 +472,8 @@ const FUND_VIEWS = {
       <div class="tiles">
         <div class="card tile"><span>최대 종목</span><b>${esc(sh[0]?.ticker || sh[0]?.name || '–')}</b><small>${fmtPct(sh[0]?.weight, 1)}</small></div>
         <div class="card tile"><span>상위 5 · 10 비중</span><b>${fmtPct(cw(5), 0)} · ${fmtPct(cw(10), 0)}</b><small>상위 20 ${fmtPct(cw(20), 0)}</small></div>
-        <div class="card tile"><span>주식</span><b>${fmtUsd(val(sh))}</b><small>${sh.length}종목 · 평가액의 ${fmtPct(val(sh) / total * 100, 0)}</small></div>
-        <div class="card tile"><span>옵션 CALL · PUT</span><b>${fmtUsd(val(calls))} · ${fmtUsd(val(puts))}</b><small>기초자산 명목가 기준 · ${calls.length + puts.length}건</small></div>
+        <div class="card tile"><span>주식</span><b>${fmtUsd(val(sh))}</b><small>${sh.length}종목${val(calls) + val(puts) ? ` · 옵션 명목가는 주식의 ${((val(calls) + val(puts)) / total).toFixed(1)}배` : ' · 옵션 없음'}</small></div>
+        <div class="card tile"><span>옵션 CALL · PUT</span><b>${fmtUsd(val(calls))} · ${fmtUsd(val(puts))}</b><small title="${esc(OPT_TIP)}">기초자산 명목가 · 비중 합계에 넣지 않음 · ${calls.length + puts.length}건</small></div>
       </div>
       <div class="two structure">
         <div class="card"><div class="chart-head"><h2>비중 구성</h2><span class="faint small">주식 상위 7개 + 기타</span></div><div class="chart" id="donut"></div></div>
@@ -535,24 +545,27 @@ const FUND_VIEWS = {
 
   aum(body, d) {
     const qs = d.history.quarters;
+    const hasOpt = qs.some((q) => optNotional(q));
     body.innerHTML = `<div class="two">
-      <div class="card"><div class="chart-head"><h2>13F 평가액</h2><span class="faint small">막대 = 평가액 · 선 = 종목 수</span></div><div class="chart" id="aumbar"></div></div>
+      <div class="card"><div class="chart-head"><h2>주식 평가액</h2><span class="faint small">막대 = 주식 평가액${hasOpt ? ' · 옅은 막대 = 옵션 명목가(참고)' : ''} · 선 = 종목 수</span></div><div class="chart" id="aumbar"></div></div>
       <div class="card"><div class="chart-head"><h2>평가액 변화 분해</h2><span class="faint small">가격 효과(추정) + 순매매·기타</span></div><div class="chart" id="aumsplit"></div></div></div>
-      <div class="card" style="margin-top:12px"><div class="table-wrap"><table><thead><tr><th>분기</th><th>공시일</th><th class="r">13F 평가액</th><th class="r">변화</th><th class="r">가격 효과(추정)</th><th class="r">순매매·기타(추정)</th><th class="r">종목 수</th><th class="r">상위 10 비중</th></tr></thead><tbody>
+      <div class="card" style="margin-top:12px"><div class="table-wrap"><table><thead><tr><th>분기</th><th>공시일</th><th class="r">주식 평가액</th><th class="r">변화</th><th class="r">가격 효과(추정)</th><th class="r">순매매·기타(추정)</th><th class="r">종목 수</th><th class="r">상위 10 비중</th>${hasOpt ? '<th class="r" title="기초 주식 명목가">옵션 명목가</th>' : ''}</tr></thead><tbody>
       ${[...qs].reverse().map((q) => `<tr class="${q.period === d.period ? 'cur' : ''}"><td><b>${q.label}</b></td><td class="small">${esc(q.filedAt || '–')}</td><td class="r">${fmtUsd(q.totalValue)}</td>
         <td class="r">${q.prevTotalValue ? signed((q.totalValue / q.prevTotalValue - 1) * 100) : '–'}</td><td class="r">${usdSigned(q.priceEffect)}</td><td class="r">${usdSigned(q.netFlow)}</td>
-        <td class="r">${fmtNum(q.positions)}</td><td class="r">${fmtPct(q.top10Weight, 0)}</td></tr>`).join('')}</tbody></table></div></div>
-      <p class="note" style="margin-top:16px">13F 평가액은 미국 상장 주식·옵션(명목가)의 분기 말 평가액이며 펀드 전체 운용 규모(현금·공매도·해외 자산 포함)와 다릅니다.
-      가격 효과 = 직전 분기 평가액 × 추정 분기 수익률, 순매매·기타 = 나머지(매수·매도, 옵션, 추정 오차)입니다.</p>`;
+        <td class="r">${fmtNum(q.positions)}</td><td class="r">${fmtPct(q.top10Weight, 0)}</td>${hasOpt ? `<td class="r faint" title="${esc(optLabel(q))}">${optNotional(q) ? fmtUsd(optNotional(q)) : '–'}</td>` : ''}</tr>`).join('')}</tbody></table></div></div>
+      <p class="note" style="margin-top:16px">주식 평가액은 13F 에 신고된 미국 상장 주식의 분기 말 평가액이며 펀드 전체 운용 규모(현금·공매도·해외 자산 포함)와 다릅니다.
+      옵션은 기초 주식의 명목가로만 신고되고 실제로 낸 프리미엄·행사가·만기가 없어 평가액과 비중에 넣지 않고 따로 표시합니다.
+      가격 효과 = 직전 분기 주식 평가액 × 추정 분기 수익률, 순매매·기타 = 나머지(매수·매도, 추정 오차)입니다.</p>`;
     chart($('#aumbar'), {
       grid: { left: 64, right: 48, top: 36, bottom: 36 },
-      tooltip: tip({ trigger: 'axis', formatter: (ps) => `${ps[0].name}<br>${ps.map((x) => `${x.marker}${x.seriesName} ${x.seriesIndex ? fmtNum(x.value) : fmtUsd(x.value)}`).join('<br>')}` }),
+      tooltip: tip({ trigger: 'axis', formatter: (ps) => `${ps[0].name}<br>${ps.map((x) => `${x.marker}${x.seriesName} ${x.seriesName === '종목 수' ? fmtNum(x.value) : fmtUsd(x.value)}`).join('<br>')}` }),
       legend: legend(),
       xAxis: { type: 'category', data: qs.map((q) => q.label), ...axis({ splitLine: { show: false } }) },
       yAxis: [valueAxis(fmtUsd),
         { type: 'value', ...axis({ splitLine: { show: false } }), axisLabel: { color: css('--text-3'), fontSize: 11 } }],
       series: [
-        { name: '13F 평가액', type: 'bar', barMaxWidth: 36, data: qs.map((q) => q.totalValue), itemStyle: { color: css('--mark'), borderRadius: [3, 3, 0, 0] } },
+        { name: '주식 평가액', type: 'bar', barMaxWidth: 36, data: qs.map((q) => q.totalValue), itemStyle: { color: css('--mark'), borderRadius: [3, 3, 0, 0] } },
+        ...(hasOpt ? [{ name: '옵션 명목가', type: 'bar', barMaxWidth: 36, data: qs.map((q) => optNotional(q) || null), itemStyle: { color: css('--s-other'), borderRadius: [3, 3, 0, 0] } }] : []),
         { name: '종목 수', type: 'line', yAxisIndex: 1, data: qs.map((q) => q.positions), symbolSize: 6, lineStyle: { color: css('--text-2'), width: 2 }, itemStyle: { color: css('--text-2') } },
       ],
     });
@@ -585,7 +598,7 @@ const FUND_VIEWS = {
       exit: ['청산', (p) => p.action === 'exit'], dd: ['하락 중 추가', doubledDown], opt: ['옵션', (p) => p.kind === 'PUT' || p.kind === 'CALL'],
     };
     const keep = (k, p) => filters[k][1](p) && (k === 'opt' || k === 'all' || p.kind === '');
-    const maxW = Math.max(...d.positions.map((p) => p.weight), 1);
+    const maxW = Math.max(...d.positions.filter((p) => p.kind === '').map((p) => p.weight), 1);
     const span = d.histPeriods.length > 1 ? `${d.histPeriods[0]}→${d.histPeriods.at(-1)}` : '';
     let shown = [];
     const renderRows = () => {
@@ -599,7 +612,7 @@ const FUND_VIEWS = {
         <tbody>${shown.map((p, i) => `<tr class="${p.kind === '' ? 'click' : ''}" data-i="${i}" ${p.kind === '' ? 'aria-expanded="false" title="가격·매매 이력 펼치기"' : ''}>
           <td>${tkLink(p)}${p.kind ? ` <span class="tag">${p.kind}</span>` : ''}${p.split ? ` <span class="tag" title="주식 분할을 감지해 직전 주식 수를 보정했습니다">분할 ×${+p.split.toFixed(2)}</span>` : ''}</td>
           <td><div class="nm" title="${esc(p.name)}">${esc(p.name)}</div></td>
-          <td class="r"><span class="wbar" style="width:${p.weight / maxW * 60}px"></span>${fmtPct(p.weight, 2)}</td>
+          <td class="r">${p.kind ? `<span class="faint" title="옵션 명목가 ÷ 주식 평가액 (비중 합계에 들어가지 않음)">${fmtPct(p.weight, 2)}*</span>` : `<span class="wbar" style="width:${p.weight / maxW * 60}px"></span>${fmtPct(p.weight, 2)}`}</td>
           <td class="r">${fmtUsd(p.value)}</td><td class="r">${fmtNum(p.shares)}</td>
           <td><span class="tag ${p.action}">${ACTION[p.action]}</span>${doubledDown(p) ? ' <span class="tag dd" title="이번 분기 주가 하락에도 주식 수를 늘림">하락 중 추가</span>' : ''}</td>
           <td class="r">${p.action === 'new' ? '<span class="pos">신규</span>' : signed(p.changePct)}</td>

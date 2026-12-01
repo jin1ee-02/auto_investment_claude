@@ -168,6 +168,33 @@ def market(prev, cur):
     return prices, splits
 
 
+EMPTY_BOOK = {'stock': 0.0, 'call': 0.0, 'put': 0.0, 'positions': 0}
+
+
+@versioned(maxsize=64)
+def books(period):
+    """{cik: {stock, call, put, positions}} for every filing of `period`.
+
+    Weights and AUM use `stock`, the value of share positions. A 13F reports options at the value
+    of the shares underneath (notional), not at what the fund paid for them, and without strike or
+    expiry, so adding them to the shares would make an options-heavy fund look several times larger
+    and shrink every stock's weight. Options are kept apart as `call` and `put` notional.
+    """
+    out = {cik: dict(EMPTY_BOOK) for (cik,) in db.run('SELECT cik FROM filings WHERE period=?', (period,))}
+    for cik, kind, value, count in db.run(
+            'SELECT cik, kind, SUM(value), SUM(value > 0) FROM holdings WHERE period=? GROUP BY cik, kind', (period,)):
+        book = out.setdefault(cik, dict(EMPTY_BOOK))
+        if kind == '':
+            book['stock'], book['positions'] = value or 0.0, count or 0
+        elif kind in ('CALL', 'PUT'):
+            book[kind.lower()] = value or 0.0
+    return out
+
+
+def book(cik, period):
+    return books(period).get(cik, EMPTY_BOOK)
+
+
 def fund_diff(cik, period, min_change=0.0):
     """Positions of one fund at `period` compared with the previous quarter."""
     prev = previous_period(period)
@@ -178,8 +205,8 @@ def fund_diff(cik, period, min_change=0.0):
     cur_rows = {(r['key'], r['kind']): r for r in db.rows('SELECT * FROM holdings WHERE cik=? AND period=?', (cik, period))}
     prev_rows = {(r['key'], r['kind']): r for r in db.rows('SELECT * FROM holdings WHERE cik=? AND period=?', (cik, prev))}
     prices, splits = market(prev, period)
-    total = filing['total_value'] or 1
-    prev_total = (prev_filing['total_value'] if prev_filing else 0) or 1
+    total = book(cik, period)['stock'] or 1          # weights are shares of the stock book; options read against it too
+    prev_total = (book(cik, prev)['stock'] if prev_filing else 0) or 1
     positions = []
     for ident in cur_rows.keys() | prev_rows.keys():
         now, was = cur_rows.get(ident), prev_rows.get(ident)
@@ -292,9 +319,11 @@ def fund_history(cik):
         ret = copy_return(cik, period) if prev in have else None
         bench = benchmark_return(period) if ret else None
         rows = db.rows("SELECT value FROM holdings WHERE cik=? AND period=? AND kind='' ORDER BY value DESC", (cik, period))
-        total = f['total_value'] or 0
+        b = book(cik, period)
+        total = b['stock']
         q = {'period': period, 'label': period_label(period), 'filedAt': f['filed_at'], 'totalValue': total,
-             'positions': f['positions'], 'returnPct': ret['returnPct'] if ret else None,
+             'callValue': b['call'], 'putValue': b['put'], 'reportedValue': f['total_value'],
+             'positions': b['positions'], 'returnPct': ret['returnPct'] if ret else None,
              'coveragePct': ret['coveragePct'] if ret else None, 'benchPct': bench['returnPct'] if bench else None,
              'top10Weight': sum(r['value'] for r in rows[:10]) / total * 100 if total else None,
              'top20Weight': sum(r['value'] for r in rows[:20]) / total * 100 if total else None,
@@ -435,7 +464,7 @@ def position_history(cik, period):
     fund_periods = [r['period'] for r in db.rows('SELECT period FROM filings WHERE cik=? AND period<=? ORDER BY period',
                                                  (cik, period))]
     quarters = [q for q in reversed(periods()) if q <= period]
-    totals = {r['period']: r['total_value'] or 1 for r in db.rows('SELECT period, total_value FROM filings WHERE cik=?', (cik,))}
+    totals = {q: book(cik, q)['stock'] or 1 for q in fund_periods}
     long = long_positions(cik, period)
     weights, shares = {}, {}
     for r in db.rows("SELECT period, key, value, shares FROM holdings WHERE cik=? AND kind='' AND period<=?", (cik, period)):
@@ -538,11 +567,13 @@ def fund_summary(cik, period):
               for a in ('new', 'add', 'reduce', 'exit')}
     turnover = None
     if diff['prevFiling']:
-        turnover = sum(abs(p['weightDelta'] or 0) for p in diff['positions']) / 2
+        turnover = sum(abs(p['weightDelta'] or 0) for p in diff['positions'] if p['kind'] == '') / 2
+    b = book(cik, period)
     out.update({
-        'totalValue': filing['total_value'], 'positions': filing['positions'], 'filedAt': filing['filed_at'],
+        'totalValue': b['stock'], 'positions': b['positions'], 'filedAt': filing['filed_at'],
+        'callValue': b['call'], 'putValue': b['put'], 'reportedValue': filing['total_value'],
         'source': filing['source'], 'sourceUrl': filing['source_url'],
-        'prevTotalValue': diff['prevFiling']['total_value'] if diff['prevFiling'] else None,
+        'prevTotalValue': book(cik, diff['prevPeriod'])['stock'] if diff['prevFiling'] else None,
         'top': [{'label': p['ticker'] or p['name'], 'weight': p['weight']} for p in longs[:5]],
         'top10Weight': sum(p['weight'] for p in longs[:10]),
         'top20Weight': sum(p['weight'] for p in longs[:20]),
@@ -610,8 +641,8 @@ def stock(key, period):
     """
     prev = previous_period(period)
     funds = {r['cik']: r for r in db.rows('SELECT cik, name, manager, style FROM funds')}
-    totals = {r['cik']: r['total_value'] or 1 for r in db.rows('SELECT cik, total_value FROM filings WHERE period=?', (period,))}
-    prev_totals = {r['cik']: r['total_value'] or 1 for r in db.rows('SELECT cik, total_value FROM filings WHERE period=?', (prev,))}
+    totals = {c: b['stock'] or 1 for c, b in books(period).items()}
+    prev_totals = {c: b['stock'] or 1 for c, b in books(prev).items()}
     cur = {r['cik']: r for r in db.rows("SELECT * FROM holdings WHERE key=? AND period=? AND kind=''", (key, period))}
     was = {r['cik']: r for r in db.rows("SELECT * FROM holdings WHERE key=? AND period=? AND kind=''", (key, prev))}
     ref = next(iter(cur.values()), None) or next(iter(was.values()), None)
@@ -718,8 +749,8 @@ def stock_index(period, min_change=1.0):
     for the change), how many bought and sold, total value, and the average and largest weight in a holder's book.
     """
     prev = previous_period(period)
-    totals = {c: v or 1 for c, v in db.run('SELECT cik, total_value FROM filings WHERE period=?', (period,))}
-    prev_totals = {c: v or 1 for c, v in db.run('SELECT cik, total_value FROM filings WHERE period=?', (prev,))}
+    totals = {c: b['stock'] or 1 for c, b in books(period).items()}
+    prev_totals = {c: b['stock'] or 1 for c, b in books(prev).items()}
     names = dict(db.run('SELECT cik, name FROM funds'))
     _, splits = market(prev, period)
     now, before, meta = {}, {}, {}
