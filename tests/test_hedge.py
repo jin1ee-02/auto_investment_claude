@@ -370,6 +370,25 @@ class AnalysisTest(Base):
                          [('2025 Q4', 2, 10), ('2026 Q1', 2, 20), ('2026 Q2', 2, 25)])
         self.assertIsNone(analysis.stock('ZZZ', Q2))
 
+    def test_weights_and_aum_use_the_stock_book_not_option_notional(self):
+        put('1', Q1, [('AAA', 100, 1000), ('BBB', 100, 3000)])
+        put('1', Q2, [('AAA', 100, 800), ('BBB', 100, 200), ('CCC', 10, 2000, 'CALL'), ('DDD', 10, 500, 'PUT')])
+        s = analysis.fund_summary('1', Q2)
+        self.assertEqual((s['totalValue'], s['positions'], s['prevTotalValue']), (1000, 2, 4000))
+        self.assertEqual((s['callValue'], s['putValue']), (2000, 500))
+        self.assertEqual(s['reportedValue'], 3500)                                  # what the 13F itself totals
+        self.assertAlmostEqual(s['top'][0]['weight'], 80.0)                         # 800 of 1000, not of 3500
+        self.assertAlmostEqual(s['top20Weight'], 100.0)
+        diff = {p['key']: p for p in analysis.fund_diff('1', Q2)['positions']}
+        self.assertAlmostEqual(diff['AAA']['prevWeight'], 25.0)
+        self.assertAlmostEqual(s['turnover'], 55.0)                                 # options leave turnover alone
+        q = analysis.fund_history('1')['quarters'][-1]
+        self.assertEqual((q['totalValue'], q['positions'], q['callValue'], q['putValue']), (1000, 2, 2000, 500))
+        self.assertAlmostEqual(q['top10Weight'], 100.0)
+        self.assertAlmostEqual(analysis.stock('AAA', Q2)['holders'][0]['weight'], 80.0)
+        row = next(r for r in analysis.stock_index(Q2)['rows'] if r['key'] == 'AAA')
+        self.assertAlmostEqual(row['avgWeight'], 80.0)
+
     def test_search_ranks_exact_ticker_first(self):
         put('1', Q2, [('AAA', 1, 10), ('AAAB', 1, 10), ('XAAA', 1, 10)], name='Alpha Capital')
         r = analysis.search('aaa', Q2)

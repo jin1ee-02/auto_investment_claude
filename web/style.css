@@ -393,3 +393,4 @@ main[aria-busy]:has(> .loading) { opacity: 1; }
   .gsearch + .top-right { margin-left: auto; }
   .head .right input[type=search] { width: 100%; }
 }
+.fund .n .opt { margin-top: 2px; font-size: 11px; color: var(--text-3); cursor: help; }
