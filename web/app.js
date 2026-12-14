@@ -973,6 +973,7 @@ async function pageStock(arg) {
       <span class="faint small">선 = 분기 말 가격 (13F 평가액÷주식 수, 분할 보정) · ${s.history.length ? `${esc(s.history[0].label)}부터` : ''}</span></div>
       <div class="chart" id="shist"></div>
       <p class="faint small chart-foot">추적 중인 펀드 기준입니다. 펀드마다 13F 기록이 시작된 시점이 달라 앞쪽 분기일수록 집계 대상 펀드가 적습니다(툴팁의 "공시 펀드").</p></div>
+    ${s.researchable ? '<div class="card" id="analysts" style="margin-bottom:16px"><div class="pad"><h2>애널리스트 의견</h2><p class="faint small">불러오는 중… (처음 여는 종목은 10초쯤 걸립니다)</p></div></div>' : ''}
     <div class="card"><div class="pad" style="display:flex;gap:12px;align-items:baseline;flex-wrap:wrap"><h2>보유 펀드</h2><span class="faint small">${held.length}곳 보유${s.exitCount ? ` · ${s.exitCount}곳 청산` : ''} · 행을 누르면 그 펀드의 보유 내역으로 이동</span></div>
       <div class="table-wrap"><table><thead><tr><th>펀드</th><th>변화</th><th class="r">비중</th><th class="r" title="그 펀드의 주식 포지션 중 평가액 순위">펀드 내 순위</th><th class="r">평가액</th><th class="r">주식 수</th><th class="r">주식 수 변화</th><th class="r">비중 변화</th><th class="r">추정 매매액</th>
         <th class="r" title="연속 보유 분기 수. +는 기록된 첫 13F 분기부터 보유">보유</th><th class="r" title="주식 수가 늘어난 분기마다 분기 말 가격에 샀다고 본 평균 단가">추정 매입가</th><th class="r">손익</th></tr></thead><tbody>
@@ -1006,6 +1007,51 @@ async function pageStock(arg) {
   };
   view.querySelectorAll('#smetric button').forEach((b) => b.onclick = () => { stockMetric = b.dataset.k; draw(); });
   draw();
+  if (s.researchable) loadAnalysts(s.ticker).catch(report);
+}
+
+// Human analysts, apart from the app's own AI research: Wall Street rating changes (Yahoo) and
+// Korean broker reports (Hankyung Consensus, linked to the PDF on its server, never copied).
+const STREET_ACTION = { up: ['상향', 'add'], down: ['하향', 'reduce'], init: ['신규', ''], main: ['유지', ''], reit: ['재확인', ''] };
+const STREET_KO = [['strongBuy', '적극 매수'], ['buy', '매수'], ['hold', '보유'], ['sell', '매도'], ['strongSell', '적극 매도']];
+async function loadAnalysts(ticker) {
+  const a = await api(`/stocks/${encodeURIComponent(ticker)}/analysts`);
+  const box = $('#analysts');
+  if (!box) return;
+  const st = a.street, t = st?.targets, n = a.names;
+  const target = (r) => r.target == null ? '–' : r.priorTarget && r.priorTarget !== r.target
+    ? `${fmtMoney(r.priorTarget)} → <b>${fmtMoney(r.target)}</b> ${signed((r.target / r.priorTarget - 1) * 100)}` : fmtMoney(r.target);
+  const grade = (r) => r.from && r.from !== r.to ? `${esc(r.from)} → <b>${esc(r.to)}</b>` : esc(r.to || '–');
+  const MORE = 15;
+  const reportRow = (r, i) => `<tr${i >= MORE ? ' class="more" hidden' : ''}><td class="mono small">${esc(r.date)}</td><td><span class="tag">${esc(r.kind)}</span></td>
+    <td><a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">${esc(r.title)} ↗</a></td><td>${esc(r.firm)}</td><td class="faint">${esc(r.author)}</td></tr>`;
+  box.innerHTML = `<div class="pad"><h2>애널리스트 의견</h2>
+      <p class="faint small">이 앱의 AI 리서치와 별개로, 증권사 애널리스트들이 낸 의견입니다.</p></div>
+    <div class="pad" style="padding-top:0"><h3>월가 증권사</h3>
+      ${a.streetError ? `<p class="note warn">야후에서 불러오지 못했습니다: ${esc(a.streetError)}</p>` : `
+      <p class="small">${t ? `목표가 평균 <b>${fmtMoney(t.mean)}</b> · 중앙 ${fmtMoney(t.median)} · 범위 ${fmtMoney(t.low)} ~ ${fmtMoney(t.high)}${t.current ? ` · 현재가 ${fmtMoney(t.current)} (평균 목표가까지 ${signed((t.mean / t.current - 1) * 100)})` : ''}` : '목표가 정보 없음'}</p>
+      ${st?.counts ? `<p class="small">이번 달 의견 분포: ${STREET_KO.map(([k, l]) => `${l} <b>${st.counts[k]}</b>`).join(' · ')}</p>` : ''}
+      <div class="table-wrap"><table><thead><tr><th>날짜</th><th>증권사</th><th>변경</th><th>의견</th><th class="r">목표가</th></tr></thead><tbody>
+      ${st?.changes?.length ? st.changes.map((r, i) => { const [label, cls] = STREET_ACTION[r.action] || [r.action, '']; return `<tr${i >= MORE ? ' class="more" hidden' : ''}><td class="mono small">${esc(r.date)}</td><td>${esc(r.firm)}</td><td><span class="tag ${cls}">${esc(label)}</span></td><td>${grade(r)}</td><td class="r">${target(r)}</td></tr>`; }).join('') : '<tr><td colspan="5" class="empty">최근 1년 의견 변경이 없습니다</td></tr>'}
+      </tbody></table></div>
+      ${st?.changes?.length > MORE ? `<button class="btn sm more-btn" style="margin-top:8px">${st.changes.length - MORE}개 더 보기</button>` : ''}`}</div>
+    <div class="pad"><h3>국내 증권사 리포트</h3>
+      <p class="small faint">검색어: ${a.searched.map(esc).join(' · ') || '없음'}${n.ko ? '' : ' (한글 종목명 없음)'} <button class="btn sm" id="koname">${n.ko ? '한글 종목명 수정' : '한글 종목명 입력'}</button>${n.ko && n.koSource === 'model' ? ' <span title="AI 가 정한 이름입니다. 리포트가 안 나오면 고쳐 주세요.">· AI 가 정한 이름</span>' : ''}</p>
+      ${a.reportsError ? `<p class="note warn">${esc(a.reportsError)}</p>` : `
+      <div class="table-wrap"><table><thead><tr><th>날짜</th><th>분류</th><th>제목 (원문 PDF)</th><th>증권사</th><th>작성자</th></tr></thead><tbody>
+      ${a.reports.length ? a.reports.map(reportRow).join('') : '<tr><td colspan="5" class="empty">최근 1년 리포트가 없습니다</td></tr>'}
+      </tbody></table></div>
+      ${a.reports.length > MORE ? `<button class="btn sm more-btn" style="margin-top:8px">${a.reports.length - MORE}개 더 보기</button>` : ''}`}
+    </div>
+    <p class="faint small pad" style="padding-top:0">출처: Yahoo Finance(의견·목표가 변경 기록), 한경 컨센서스(리포트 목록, 제목을 누르면 한경 서버의 원문 PDF가 열립니다). 투자 권유가 아닙니다.</p>`;
+  box.querySelectorAll('.more-btn').forEach((b) => b.onclick = () => { b.previousElementSibling.querySelectorAll('tr.more').forEach((tr) => tr.hidden = false); b.remove(); });
+  $('#koname').onclick = guard(async () => {
+    const ko = prompt(`${ticker} 의 한글 종목명 (국내 증권사 리포트 제목에 쓰이는 이름, 비우면 영문명으로만 검색)`, n.ko || '');
+    if (ko === null) return;
+    await api(`/stocks/${encodeURIComponent(ticker)}/names`, { method: 'PUT', body: { ko } });
+    box.querySelector('.pad').insertAdjacentHTML('beforeend', '<p class="faint small">다시 불러오는 중…</p>');
+    await loadAnalysts(ticker);
+  });
 }
 function stockChart(el, s) {
   const h = s.history;
@@ -1071,7 +1117,7 @@ marked.use({ tokenizer: { del(src) {
   if (src[0] === '~') return { type: 'text', raw: '~', text: '~' };
   return false;
 } } });
-const REPORT_TABS = [['final', '최종 판단'], ['trader', '트레이더'], ['plan', '리서치 매니저'], ['market', '시장·기술'], ['fundamentals', '재무'], ['news', '뉴스'], ['sentiment', '소셜 심리'], ['bull', '강세 논거'], ['bear', '약세 논거'], ['riskAggressive', '리스크: 공격'], ['riskConservative', '리스크: 보수'], ['riskNeutral', '리스크: 중립']];
+const REPORT_TABS = [['final', '최종 판단'], ['trader', '트레이더'], ['plan', '리서치 매니저'], ['market', '시장·기술'], ['fundamentals', '재무'], ['news', '뉴스'], ['bull', '강세 논거'], ['bear', '약세 논거'], ['riskAggressive', '리스크: 공격'], ['riskConservative', '리스크: 보수'], ['riskNeutral', '리스크: 중립']];
 async function pageReport(id) {
   const j = await api(`/research/${id}`);
   const tabs = REPORT_TABS.filter(([k]) => j.reports?.[k]);

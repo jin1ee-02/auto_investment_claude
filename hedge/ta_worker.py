@@ -4,6 +4,10 @@
 
 The upstream graph (analysts -> bull/bear debate -> trader -> risk debate -> portfolio
 manager) is used unmodified; `ta_data` only adds data sources behind three of its tools.
+Three of its four analysts run: the social-sentiment one is left out. Its sources were Yahoo
+headlines the news analyst already reads, a page of StockTwits messages and Reddit, which now
+refuses unauthenticated reads; none of them is archived, so a past-dated run read today's posts.
+The later agents are told the report is absent rather than given a blank one.
 Progress is printed as one JSON object per line so the parent can show which stage is
 running; the full result goes to the output file.
 """
@@ -12,10 +16,11 @@ import sys
 
 from . import config, ta_data
 
+ANALYSTS = ('market', 'news', 'fundamentals')
+
 # state field -> (stage shown while the *next* thing is being produced)
 STAGES = [
     ('market_report', '시장·기술 분석'),
-    ('sentiment_report', '소셜 심리 분석'),
     ('news_report', '뉴스 분석'),
     ('fundamentals_report', '재무 분석'),
     ('investment_plan', '강세·약세 토론'),
@@ -73,7 +78,7 @@ def main(ticker, trade_date, out_path):
     emit(event='stage', done=0, total=len(STAGES), stage='에이전트 준비')
     ta_data.install()
     from tradingagents.graph.trading_graph import TradingAgentsGraph
-    graph = TradingAgentsGraph(debug=False, config=build_config())
+    graph = TradingAgentsGraph(selected_analysts=ANALYSTS, debug=False, config=build_config())
     graph.graph = StreamingGraph(graph.graph)
     emit(event='stage', done=0, total=len(STAGES), stage=STAGES[0][1])
     state, rating = graph.propagate(ticker, trade_date)
@@ -87,7 +92,6 @@ def main(ticker, trade_date, out_path):
             'market': state.get('market_report', ''),
             'fundamentals': state.get('fundamentals_report', ''),
             'news': state.get('news_report', ''),
-            'sentiment': state.get('sentiment_report', ''),
             'bull': debate.get('bull_history', ''), 'bear': debate.get('bear_history', ''),
             'riskAggressive': risk.get('aggressive_history', ''),
             'riskConservative': risk.get('conservative_history', ''),

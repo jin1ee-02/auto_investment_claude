@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS orders(
   status TEXT NOT NULL, client_order_id TEXT, broker_order_id TEXT, research_id INTEGER, rating TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS paper_positions(symbol TEXT PRIMARY KEY, quantity INTEGER NOT NULL, avg_price REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- Korean name of a US ticker, as Korean brokers title their reports. source: model (proposed by the
+-- research quick model) | user (typed on the stock page). ko_name NULL = none known.
+CREATE TABLE IF NOT EXISTS stock_names(ticker TEXT PRIMARY KEY, ko_name TEXT, source TEXT NOT NULL, updated_at TEXT NOT NULL);
 -- Every 13F quarter on record for each fund (back to its first filing on 13f.info), share positions only.
 -- Used for cost basis and holding periods, which need more than the recent quarters in `holdings`.
 -- Only securities some tracked fund holds in `holdings` are kept, so the table stays small.

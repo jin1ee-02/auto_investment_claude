@@ -30,7 +30,8 @@ class Base(unittest.TestCase):
     def setUp(self):
         for table in ('funds', 'filings', 'holdings', 'securities', 'research', 'orders', 'paper_positions', 'kv',
                       'history', 'history_filings', 'splits', 'split_checks', 'split_unknown', 'raw_files',
-                      'filing_versions', 'holdings_versions', 'runs', 'dq_results', 'dq_events', 'dq_run_stats'):
+                      'filing_versions', 'holdings_versions', 'runs', 'dq_results', 'dq_events', 'dq_run_stats',
+                      'stock_names'):
             db.run(f'DELETE FROM {table}')
         analysis.invalidate()
 
@@ -624,6 +625,11 @@ class ResearchDataTest(unittest.TestCase):
         self.assertEqual(cfg['tool_vendors']['get_insider_transactions'], 'sec_form4,yfinance')
         self.assertNotIn('get_news', DEFAULT_CONFIG['tool_vendors'])
 
+    def test_worker_leaves_the_social_analyst_out(self):
+        from hedge import ta_worker
+        self.assertEqual(ta_worker.ANALYSTS, ('market', 'news', 'fundamentals'))
+        self.assertNotIn('sentiment_report', [field for field, _ in ta_worker.STAGES])
+
     def test_company_name_and_8k_description(self):
         self.assertEqual(self.ta.clean_name('NVIDIA CORP'), 'NVIDIA')
         self.assertEqual(self.ta.clean_name('Alphabet Inc.'), 'Alphabet')
@@ -739,6 +745,90 @@ class ResearchDataTest(unittest.TestCase):
         self.assertEqual([f['filed'] for f in found], ['2026-12-04', '2026-11-17', '2026-08-26'])
         self.assertEqual(found[1]['items'], ['2.02', '9.01'])
         self.assertTrue(found[0]['base'].endswith('/1045810/000126000095/'))
+
+
+HANKYUNG_PAGE = """<table><tr><th>작성일</th></tr>
+<tr class="first"><td class="first txt_number">2026-12-10</td><td>해외</td>
+<td class="text_l"><a href="/analysis/downpdf?report_idx=654865" target="_blank">엔비디아, 저PER의 역설 &amp; 조건 </a>
+<div class="layerPop"><div id="content_654865"><strong>x</strong></div></div></td>
+<td>신승윤</td><td>한화투자증권</td><td><div class="dv_input"><a href="/analysis/downpdf?report_idx=654865"><img/></a></div></td></tr>
+<tr><td>no report here</td></tr></table>"""
+
+
+class AnalystsTest(Base):
+    """Analyst views: names, Hankyung parsing, Yahoo rows. Network and model calls are stubbed."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+        from hedge import analysts
+        self.mock, self.an = mock, analysts
+        analysts._cache.clear()
+
+    def test_hankyung_rows_are_parsed_with_a_link_to_the_pdf(self):
+        rows = self.an.parse_reports(HANKYUNG_PAGE)
+        self.assertEqual(rows, [{'id': '654865', 'date': '2026-12-10', 'kind': '해외', 'title': '엔비디아, 저PER의 역설 & 조건',
+                                 'author': '신승윤', 'firm': '한화투자증권',
+                                 'url': 'https://consensus.hankyung.com/analysis/downpdf?report_idx=654865'}])
+
+    def test_reports_found_by_both_names_are_listed_once_newest_first(self):
+        a = {'id': '1', 'date': '2026-12-01', 'title': '엔비디아 점검'}
+        b = {'id': '2', 'date': '2026-12-05', 'title': 'NVIDIA 실적'}
+        with self.mock.patch.object(self.an, 'search_reports', side_effect=[[a], [b, dict(a)]]):
+            self.assertEqual([r['id'] for r in self.an.korean_reports(['엔비디아', 'NVIDIA'])], ['2', '1'])
+
+    def test_a_name_inside_another_word_is_not_a_match(self):
+        match = self.an.names_the_stock
+        self.assertTrue(match('엔비디아, 저PER의 역설', '엔비디아'))
+        self.assertTrue(match('[Meritz DM] 엔비디아의 2Q26 실적발표', '엔비디아'))
+        self.assertTrue(match('NVIDIA의 AEMA 출범', 'NVIDIA'))
+        self.assertFalse(match('탄소섬유일회성비용소멸로어느정도정상화', '로어'))
+        self.assertFalse(match('Applebee rally', 'APPLE'))
+        self.assertTrue(match('반도체 업종 점검', '엔비디아'))     # matched outside the title
+        self.assertFalse(match('메타버스 산업 점검', '메타'))
+        # A name of several words: the whole name, or a Korean first word standing alone.
+        self.assertTrue(match('[메타 플랫폼스] Muse의 업사이드', '메타 플랫폼스'))
+        self.assertTrue(match('AI Money Map : 메타의 Muse', '메타 플랫폼스'))
+        self.assertFalse(match('메타버스 산업 점검', '메타 플랫폼스'))
+        self.assertFalse(match('클라우드 플랫폼스 경쟁', '메타 플랫폼스'))
+        self.assertTrue(match('Meta Platforms 3Q 리뷰', 'META PLATFORMS'))
+        self.assertFalse(match('Meta Trend: EMIB이 끌고', 'META PLATFORMS'))
+
+    def test_a_name_of_several_words_is_searched_word_by_word(self):
+        # Hankyung finds nothing for a term with a space, so each word is its own query.
+        pages = {'메타': [{'id': '1', 'date': '2026-10-02', 'title': '메타의 Muse'},
+                         {'id': '9', 'date': '2026-10-03', 'title': '메타버스 점검'}],
+                 '플랫폼스': [{'id': '2', 'date': '2026-10-23', 'title': '[메타 플랫폼스] Muse'}]}
+        with self.mock.patch.object(self.an, 'search_reports', side_effect=lambda q: pages.get(q, [])) as search:
+            found = self.an.korean_reports(['메타 플랫폼스'])
+        self.assertEqual([c.args[0] for c in search.call_args_list], ['메타', '플랫폼스'])
+        self.assertEqual([r['id'] for r in found], ['2', '1'])
+
+    def test_korean_name_is_asked_once_and_the_users_wins(self):
+        db.run("INSERT INTO holdings(cik,period,key,kind,ticker,name,value,shares) VALUES('1','2026-09-30','NVDA','','NVDA','NVIDIA CORP',1,1)")
+        with self.mock.patch.object(config, 'research_config', return_value={'ready': True}), \
+                self.mock.patch.object(self.an, 'propose_korean', return_value='엔비디아') as ask:
+            self.assertEqual(self.an.names('NVDA'), {'en': 'NVIDIA', 'ko': '엔비디아', 'koSource': 'model'})
+            self.an.names('NVDA')
+            self.assertEqual(ask.call_count, 1)
+            self.an.set_korean('NVDA', '엔비디아 코퍼레이션')
+            self.assertEqual(self.an.names('NVDA')['ko'], '엔비디아 코퍼레이션')
+            self.assertEqual(self.an.names('NVDA')['koSource'], 'user')
+        with self.assertRaises(ValueError):
+            self.an.set_korean('NVDA', 'NVIDIA')          # no Hangul: not a Korean name
+        self.assertEqual(self.an.valid_korean('"알파벳"'), '알파벳')
+        self.assertIsNone(self.an.valid_korean('NONE'))
+
+    def test_street_rows_keep_the_last_year_newest_first(self):
+        import pandas as pd
+        frame = pd.DataFrame({'Firm': ['UBS', 'Citi', 'Old'], 'ToGrade': ['Buy', 'Buy', 'Hold'],
+                              'FromGrade': ['Buy', 'Hold', ''], 'Action': ['main', 'up', 'init'],
+                              'currentPriceTarget': [170.0, 190.0, 0.0], 'priorPriceTarget': [220.0, 0.0, 0.0]},
+                             index=pd.to_datetime(['2026-12-07 18:00', '2026-12-08 12:00', '2025-01-02 09:00']))
+        rows = self.an.street_rows(frame, pd.Timestamp('2025-12-14').date())
+        self.assertEqual([(r['date'], r['firm'], r['action']) for r in rows],
+                         [('2026-12-08', 'Citi', 'up'), ('2026-12-07', 'UBS', 'main')])
+        self.assertEqual((rows[0]['target'], rows[0]['priorTarget']), (190.0, None))
 
 
 def rows_of(*items):

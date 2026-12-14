@@ -12,7 +12,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, config, db, funds_seed, lineage, quality, research, sources, toss, trading
+from . import analysis, analysts, config, db, funds_seed, lineage, quality, research, sources, toss, trading
 
 app = FastAPI(title='Hedge Insight', docs_url=None, redoc_url=None, openapi_url=None)
 AUTO_REFRESH_HOURS = 12
@@ -395,6 +395,30 @@ def stock(key: str, period: str | None = None):
     return {**found, 'research': marks.get(found['ticker']) if found['ticker'] else None,
             'researchable': research.is_us_ticker(found['ticker']),
             'periods': [{'period': p, 'label': sources.period_label(p)} for p in analysis.periods()]}
+
+
+def us_stock_ticker(key):
+    """The ticker of a tracked US stock, or 404: analyst views exist only for US listings."""
+    row = db.one("SELECT ticker FROM holdings WHERE (key=? OR ticker=?) AND ticker<>'' ORDER BY period DESC LIMIT 1",
+                 (key, key))
+    if not row or not research.is_us_ticker(row['ticker']):
+        raise HTTPException(404, f'{key}: 미국 상장 종목만 애널리스트 의견을 볼 수 있습니다')
+    return row['ticker']
+
+
+@app.get('/api/stocks/{key}/analysts')
+def stock_analysts(key: str):
+    return analysts.overview(us_stock_ticker(key))
+
+
+@app.put('/api/stocks/{key}/names')
+async def stock_names(key: str, request: Request):
+    body = await request.json()
+    try:
+        analysts.set_korean(us_stock_ticker(key), body.get('ko'))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {'ok': True}
 
 
 # ───────────────────────────── API: research ─────────────────────────────
