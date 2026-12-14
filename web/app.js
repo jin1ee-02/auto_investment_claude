@@ -187,7 +187,7 @@ async function route() {
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.tab === ({ fund: 'funds', stock: 'stocks' }[tab] || tab)));
   const navOn = $('#nav a.on'), nav = $('#nav');      // on a phone the tab strip scrolls: keep the current tab in view
   if (navOn && nav.scrollWidth > nav.clientWidth) nav.scrollTo({ left: navOn.offsetLeft - nav.clientWidth / 2 + navOn.offsetWidth / 2 });
-  const pages = { funds: pageFunds, fund: pageFund, stocks: pageStocks, stock: pageStock, consensus: pageConsensus, research: arg ? pageReport : pageResearch, trade: pageTrade };
+  const pages = { funds: pageFunds, fund: pageFund, stocks: pageStocks, stock: pageStock, consensus: pageConsensus, research: arg ? pageReport : pageResearch, trade: pageTrade, data: pageData };
   view.setAttribute('aria-busy', 'true');
   // First load (or a page that failed): nothing to dim, so say that something is coming.
   if (!view.firstElementChild || view.querySelector(':scope > .card.empty:only-child')) view.innerHTML = '<div class="loading" role="status"><i></i>불러오는 중…</div>';
@@ -218,7 +218,8 @@ async function pageFunds() {
     $('#first').onclick = $('#refresh').onclick; return;
   }
   const sorters = {
-    featured: () => 0,
+    // Default: by name, so a fund added later sits in alphabetical place instead of at the bottom.
+    featured: (a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }),
     aum: (a, b) => (b.totalValue || 0) - (a.totalValue || 0),
     ret: (a, b) => (b.copyReturn?.returnPct ?? -1e9) - (a.copyReturn?.returnPct ?? -1e9),
     cum: (a, b) => (b.track?.cumPct ?? -1e9) - (a.track?.cumPct ?? -1e9),
@@ -231,10 +232,13 @@ async function pageFunds() {
       <div><h1>펀드</h1><div class="sub">${esc(data.periodLabel)} 분기 말 13F 보유 내역 · 직전 분기와 비교해 무엇을 사고 팔았는지 봅니다</div></div>
       <div class="right">
         <select id="sort" aria-label="정렬 기준">
-          <option value="featured">기본 순서</option><option value="aum">운용 규모순</option>
+          <option value="featured">이름순</option><option value="aum">운용 규모순</option>
           <option value="ret">추정 분기 수익률순</option><option value="cum">누적 추정 수익률순</option><option value="turnover">회전율순</option><option value="conc">집중도순</option>
         </select>
         <button class="btn" id="add">+ 기관 추가</button>
+        <span class="btn-group" role="group" aria-label="공통 매매 분석 대상">
+          <button class="btn" id="selall" title="이 분기 공시가 있는 펀드를 모두 공통 매매 분석에 포함">전체 선택</button><button class="btn" id="selnone" title="모든 펀드를 공통 매매 분석에서 제외">전체 해제</button>
+        </span>
         <a class="btn primary" href="#/consensus">선택한 ${state.selection.length}개 펀드의 공통 매매 보기</a>
       </div>
       <dl class="figures">
@@ -244,7 +248,6 @@ async function pageFunds() {
         ${data.newest ? `<div><dt>최신 공시 분기</dt><dd>${esc(data.newest.label)} <small>${data.newest.filed}/${data.funds.length}곳 제출</small></dd></div>` : ''}
       </dl>
     </div>
-    ${data.recent.length ? `<div class="card recent"><h3>최근 13F 공시</h3>${data.recent.map((r) => `<a class="chip" href="#/fund/${r.cik}"><b>${esc(r.name)}</b> ${esc(r.label)} · ${esc(r.filedAt)}</a>`).join('')}</div>` : ''}
     <div class="card ledger">
       <div class="ledger-head"><span></span><span>운용사</span><span class="n">주식 평가액</span><span class="n">종목 수</span><span class="n">분기 · 누적 수익률</span><span class="wide">상위 5개 비중</span><span class="wide n">이번 분기 매매</span></div>
       ${funds.map(fundCard).join('')}</div>
@@ -253,6 +256,23 @@ async function pageFunds() {
   $('#sort').value = fundSort;
   $('#sort').onchange = (e) => { fundSort = e.target.value; pageFunds(); };
   $('#add').onclick = addFundDialog;
+  // Select all = every fund with a filing this quarter; one without would only show up as "excluded".
+  const withData = data.funds.filter((f) => f.hasData).map((f) => f.cik);
+  const syncBulk = () => {
+    $('#selall').disabled = withData.every((c) => state.selection.includes(c));
+    $('#selnone').disabled = !state.selection.length;
+  };
+  const setSelection = (ciks) => guard(async () => {
+    state.selection = ciks;
+    await saveSelection();
+    view.querySelectorAll('.fund input[type=checkbox]').forEach((b) => { b.checked = state.selection.includes(b.dataset.cik); b.closest('.fund').classList.toggle('sel', b.checked); });
+    $('.head .btn.primary').textContent = `선택한 ${state.selection.length}개 펀드의 공통 매매 보기`;
+    $('#seln').textContent = state.selection.length;
+    syncBulk();
+  })();
+  $('#selall').onclick = () => setSelection([...new Set([...state.selection, ...withData])]);
+  $('#selnone').onclick = () => setSelection([]);
+  syncBulk();
   view.querySelectorAll('.fund input[type=checkbox]').forEach((box) => box.onchange = guard(async () => {
     const cik = box.dataset.cik;
     state.selection = box.checked ? [...state.selection, cik] : state.selection.filter((c) => c !== cik);
@@ -260,6 +280,7 @@ async function pageFunds() {
     await saveSelection();
     $('.head .btn.primary').textContent = `선택한 ${state.selection.length}개 펀드의 공통 매매 보기`;
     $('#seln').textContent = state.selection.length;
+    syncBulk();
   }));
 }
 function fundCard(f) {
@@ -778,17 +799,18 @@ function drawDonut(longs) {
 }
 
 // ───────────── 2. consensus ─────────────
-let minChange = 5;
+// Minimum weight change, in percentage points of each fund's stock book, for a trade to count.
+let minWeight = (() => { try { const v = parseFloat(localStorage.getItem('minWeight')); return Number.isFinite(v) && v >= 0 ? v : 0.5; } catch { return 0.5; } })();
 async function pageConsensus() {
-  const d = await api(`/consensus?period=${state.period || ''}&minChange=${minChange}`);
+  const d = await api(`/consensus?period=${state.period || ''}&minWeight=${minWeight}`);
   const names = Object.fromEntries([...d.funds, ...d.missing].map((f) => [f.cik, f.name]));
   if (!state.selection.length) { view.innerHTML = `<div class="card empty"><p>선택한 펀드가 없습니다.</p><a class="btn primary" href="#/funds">펀드 고르기</a></div>`; return; }
   const n = d.funds.length;
   view.innerHTML = `
     <div class="head">
       <div><h1>공통 매매</h1><div class="sub">${esc(d.periodLabel)} 분기에 선택한 펀드들이 <b>같이 사거나 같이 판</b> 종목 · 많이 겹칠수록 위에 표시됩니다</div></div>
-      <div class="right"><label class="small muted">최소 주식 수 변화
-        <select id="minc">${[0, 1, 5, 10, 25].map((v) => `<option value="${v}" ${v === minChange ? 'selected' : ''}>${v === 0 ? '제한 없음' : v + '% 이상'}</option>`).join('')}</select></label>
+      <div class="right"><label class="small muted" title="매매 비중 = 추정 매매액 ÷ 직전 분기 주식 포트폴리오. 포트폴리오의 이만큼 이상을 사거나 판 펀드만 매수·매도로 셉니다. 주가 변동은 빠집니다. 0 이면 제한 없음.">최소 매매 비중
+        <input type="number" id="minw" value="${minWeight}" min="0" max="100" step="0.1" inputmode="decimal" style="width:72px;text-align:right" aria-label="최소 매매 비중 (%)"> %</label>
         <a class="btn" href="#/funds">펀드 다시 고르기</a></div>
     </div>
     <div class="chips" style="margin-bottom:12px">${state.selection.map((c) => `<span class="chip">${esc(names[c] || c)}<button data-cik="${c}" title="선택 해제" aria-label="${esc(names[c] || c)} 선택 해제">✕</button></span>`).join('')}</div>
@@ -810,13 +832,19 @@ async function pageConsensus() {
     const next = tr.nextElementSibling;
     if (next?.classList.contains('detail-row')) { next.remove(); tr.setAttribute('aria-expanded', 'false'); return; }
     const r = all[tr.dataset.key]; tr.setAttribute('aria-expanded', 'true');
-    tr.insertAdjacentHTML('afterend', `<tr class="detail-row"><td colspan="7"><table><thead><tr><th>펀드</th><th>변화</th><th class="r">주식 수 변화</th><th class="r">비중</th><th class="r">비중 변화</th><th class="r">추정 매매액</th></tr></thead><tbody>
-      ${r.funds.map((f) => `<tr><td><a href="#/fund/${f.cik}" style="text-decoration:underline">${esc(f.fund)}</a></td><td><span class="tag ${f.action}">${ACTION[f.action]}</span></td>
-      <td class="r">${f.action === 'new' ? '<span class="pos">신규</span>' : signed(f.changePct)}</td><td class="r">${fmtPct(f.weight, 2)}</td><td class="r">${signed(f.weightDelta, 2, '%p')}</td>
-      <td class="r">${f.tradeValue ? fmtUsd(f.tradeValue) : '–'}</td></tr>`).join('')}</tbody></table></td></tr>`);
+    tr.insertAdjacentHTML('afterend', `<tr class="detail-row"><td colspan="7"><table><thead><tr><th>펀드</th><th>변화</th><th class="r" title="그 펀드 주식 포트폴리오 안의 평가액 순위 · 직전 → 이번 분기">펀드 내 순위</th><th class="r">주식 수 변화</th><th class="r">비중</th><th class="r">비중 변화</th><th class="r">추정 매매액</th><th class="r" title="추정 매매액 ÷ 직전 분기 주식 포트폴리오 · 필터 기준">매매 비중</th></tr></thead><tbody>
+      ${r.funds.map((f) => `<tr><td><a href="#/fund/${f.cik}" style="text-decoration:underline">${esc(f.fund)}</a></td><td>${consAction(f)}</td>
+      <td class="r num">${rankText(f)}</td><td class="r">${f.action === 'new' ? '<span class="pos">신규</span>' : signed(f.changePct)}</td><td class="r">${fmtPct(f.weight, 2)}</td><td class="r">${signed(f.weightDelta, 2, '%p')}</td>
+      <td class="r">${f.tradeValue ? fmtUsd(f.tradeValue) : '–'}</td><td class="r">${f.tradeWeight ? signed(f.tradeWeight, 2) : '–'}</td></tr>`).join('')}</tbody></table></td></tr>`);
   });
   view.querySelectorAll('.chip button').forEach((b) => b.onclick = guard(async () => { state.selection = state.selection.filter((c) => c !== b.dataset.cik); await saveSelection(); pageConsensus(); }));
-  $('#minc').onchange = (e) => { minChange = +e.target.value; pageConsensus(); };
+  $('#minw').onchange = (e) => {
+    const v = parseFloat(e.target.value);
+    if (!Number.isFinite(v) || v < 0) { e.target.value = minWeight; return; }
+    minWeight = Math.min(v, 100);
+    try { localStorage.setItem('minWeight', String(minWeight)); } catch { /* private mode: keep it for this visit */ }
+    pageConsensus();
+  };
   $('#clear').onclick = () => { state.picked.clear(); sync(); };
   $('#go').onclick = guard(async () => {
     const tickers = [...state.picked];
@@ -828,18 +856,29 @@ async function pageConsensus() {
   });
   sync();
 }
+// A trade too small to count is shown as what it was, faded, rather than as "유지" (unchanged).
+const minorTrade = (f) => f.action === 'hold' && f.tradeAction && f.tradeAction !== 'hold';
+const consAction = (f) => minorTrade(f)
+  ? `<span class="tag minor" title="매매 비중 ${f.tradeWeight > 0 ? '+' : ''}${(f.tradeWeight || 0).toFixed(2)}% 가 최소 매매 비중 ${minWeight}% 에 못 미쳐 공통 매매 집계에서 제외">${ACTION[f.tradeAction]} · 기준 미달</span>`
+  : `<span class="tag ${f.action}">${ACTION[f.action]}</span>`;
+const rankText = (f) => {
+  const fmt = (n) => n == null ? '–' : n <= 10 ? `<b>${n}위</b>` : `${n}위`;
+  return f.prevRank === f.rank ? fmt(f.rank) : `${fmt(f.prevRank)} → ${fmt(f.rank)}`;
+};
 function consTable(rows, side, n) {
   if (!rows.length) return '<div class="empty">해당 종목이 없습니다</div>';
-  return `<table><thead><tr><th></th><th>종목</th><th>${side === 'buy' ? '매수' : '매도'} 펀드</th><th class="r">${side === 'buy' ? '신규' : '청산'}</th><th class="r">비중 변화 합</th><th class="r">추정 매매액</th><th>리서치</th></tr></thead><tbody>
+  return `<table><thead><tr><th></th><th>종목</th><th>${side === 'buy' ? '매수' : '매도'} 펀드</th><th class="r">${side === 'buy' ? '신규' : '청산'}</th><th class="r" title="펀드별 매매 비중(추정 매매액 ÷ 직전 분기 주식 포트폴리오)의 합 · 같은 펀드 수 안에서 정렬 기준">매매 비중 합</th><th class="r">추정 매매액</th><th>리서치</th></tr></thead><tbody>
     ${rows.map((r) => {
       const count = side === 'buy' ? r.buyCount : r.sellCount, other = side === 'buy' ? r.sellCount : r.buyCount;
+      const top = side === 'buy' ? r.topBuyCount : r.topSellCount;
+      const topTag = top ? ` <span class="tag top" title="${side === 'buy' ? '매수 후 그 펀드의 상위 10 종목인' : '매도 전 그 펀드의 상위 10 종목이던'} 펀드 ${top}곳">TOP10 ${top}</span>` : '';
       const dotHtml = Array.from({ length: Math.min(n, 12) }, (_, i) => `<i class="${i < count ? (side === 'buy' ? 'b' : 's') : ''}"></i>`).join('');
       return `<tr class="click" data-key="${esc(r.key)}" aria-expanded="false" title="펀드별 내역 펼치기">
         <td>${r.researchable ? `<input type="checkbox" data-pick="${esc(r.ticker)}" aria-label="${esc(r.ticker)} 리서치 대상에 포함">` : ''}</td>
         <td>${tkLink(r)}<div class="nm" title="${esc(r.name)}">${esc(r.name)}</div></td>
-        <td><b class="num">${count}</b><span class="faint">/${n}</span> <span class="dots">${dotHtml}</span>${other ? `<div class="faint small">반대로 ${side === 'buy' ? '매도' : '매수'} ${other}곳</div>` : ''}</td>
+        <td><b class="num">${count}</b><span class="faint">/${n}</span> <span class="dots">${dotHtml}</span>${topTag}${other ? `<div class="faint small">반대로 ${side === 'buy' ? '매도' : '매수'} ${other}곳</div>` : ''}</td>
         <td class="r">${(side === 'buy' ? r.newCount : r.exitCount) || '–'}</td>
-        <td class="r">${signed(side === 'buy' ? r.buyWeightDelta : r.sellWeightDelta, 2, '%p')}</td>
+        <td class="r">${signed(side === 'buy' ? r.buyTradeWeight : r.sellTradeWeight, 2)}</td>
         <td class="r">${fmtUsd(side === 'buy' ? r.buyValue : r.sellValue)}</td>
         <td>${ratingTag(r.research)}${r.researchable ? '' : '<span class="faint small" title="미국 상장 티커가 확인되지 않아 리서치·주문 대상에서 제외">티커 없음</span>'}</td></tr>`;
     }).join('')}</tbody></table>`;
@@ -854,7 +893,7 @@ function matrix(d) {
       const x = r.funds.find((y) => y.cik === f.cik);
       if (!x) return '<td class="cell" style="background:transparent"></td>';
       const c = color[x.action];
-      return `<td class="cell" style="background:${c};color:${inkOn(c)}" title="${esc(f.name)} · ${ACTION[x.action]}${x.changePct != null && x.action !== 'exit' ? ` ${x.changePct > 0 ? '+' : ''}${x.changePct.toFixed(0)}%` : ''} · 비중 ${x.weight.toFixed(2)}%">${mark[x.action]}</td>`;
+      return `<td class="cell" style="background:${c};color:${inkOn(c)}" title="${esc(f.name)} · ${minorTrade(x) ? `${ACTION[x.tradeAction]} (기준 미달)` : ACTION[x.action]}${x.changePct != null && x.action !== 'exit' ? ` ${x.changePct > 0 ? '+' : ''}${x.changePct.toFixed(0)}%` : ''} · 비중 ${x.weight.toFixed(2)}%${x.tradeWeight ? ` · 매매 비중 ${x.tradeWeight > 0 ? '+' : ''}${x.tradeWeight.toFixed(2)}%` : ''}${x.rank ? ` · ${x.rank}위` : ''}">${mark[x.action]}</td>`;
     }).join('')}</tr>`).join('')}</tbody></table>`;
 }
 
@@ -1136,6 +1175,132 @@ async function pageTrade() {
   $('#save').onclick = guard(async () => { await api('/settings', { method: 'PUT', body: { buyAmountUsd: +$('#s-buy').value, overweightFactor: +$('#s-ow').value, underweightSellFraction: +$('#s-uw').value, slippagePct: +$('#s-slip').value, freshDays: +$('#s-fresh').value } }); toast('저장했습니다'); pageTrade(); });
   if ($('#reset')) $('#reset').onclick = guard(async () => { if (!confirm('모의 계좌의 보유 종목과 주문 기록을 모두 지우고 초기 현금으로 되돌릴까요?')) return; await api('/paper/reset', { method: 'POST' }); pageTrade(); });
   if ($('#rsh')) $('#rsh').onclick = guard(async () => { const r = await api('/research', { method: 'POST', body: { tickers: p.unresearched.slice(0, 20) } }); toast(`${r.queued.length}종목 리서치 대기열 추가` + (r.rejected.length ? ` · ${r.rejected.length}종목 제외` : '')); location.hash = '#/research'; });
+}
+
+// ───────────── data: how much the numbers above can be trusted ─────────────
+const DQ = {
+  not_empty: ['비어 있지 않음', '파싱한 보유 내역에 포지션이 있는지'],
+  rows_declared: ['신고 행 수', '공시가 신고한 행 수와 파싱한 행 수가 같은지'],
+  value_declared: ['신고 합계', '공시가 신고한 평가액 합계와 파싱한 합계가 같은지 (단위 오류 탐지)'],
+  value_jump: ['직전 분기 대비', '평가액이 한 분기에 1000배 가까이 움직였는지 (천 달러/달러 혼동)'],
+  price_consistency: ['가격 일관성', '평가액÷주식 수가 같은 종목을 가진 다른 펀드와 맞는지'],
+  ticker_coverage: ['티커 매핑', 'CUSIP 에 티커가 붙은 평가액 비율 (분기 비교의 키)'],
+  freshness: ['신선도', '분기 말 + 45일 마감이 지난 공시가 들어왔는지'],
+  fetch: ['수집', '마지막 수집이 성공했는지'],
+  cross_source: ['교차 검증', '같은 공시를 EDGAR 와 13f.info 에서 받아 비교'],
+  release: ['격리 해제', '운영자가 확인 후 공개'],
+};
+const DQ_STATUS = { pass: '통과', warn: '경고', error: '오류', skip: '건너뜀', published: '공개', quarantined: '격리' };
+const dqTag = (st) => `<span class="tag dq dq-${st}">${DQ_STATUS[st] || esc(st)}</span>`;
+const dqName = (c) => DQ[c]?.[0] || c;
+const fmtBytes = (n) => n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : n >= 1e3 ? `${(n / 1e3).toFixed(0)} KB` : `${n} B`;
+const duration = (a, b) => {
+  if (!a || !b) return '–';
+  const s = Math.round((new Date(b) - new Date(a)) / 1000);
+  return s >= 60 ? `${Math.floor(s / 60)}분 ${s % 60}초` : `${s}초`;
+};
+async function pageData() {
+  const d = await api('/quality');
+  const sum = Object.values(d.summary).reduce((a, c) => { for (const k in c) a[k] = (a[k] || 0) + c[k]; return a; }, {});
+  const judged = (sum.pass || 0) + (sum.warn || 0) + (sum.error || 0);
+  const open = d.issues.filter((i) => !i.acked);
+  const fresh = d.freshness.filter((f) => f.status === 'pass').length;
+  view.innerHTML = `
+    <div class="head"><div><h1>데이터 상태</h1>
+      <div class="sub">수집한 13F 는 이력 테이블에 먼저 쓰고(write) 품질 검사(audit)를 통과해야 화면에 공개(publish)됩니다. 오류가 난 분기는 격리되고, 화면은 직전에 공개한 버전을 계속 씁니다.</div></div>
+      <div class="right"><button class="btn" id="dq-rec" title="이미 공개한 공시 몇 건을 다른 출처에서 다시 받아 비교">교차 검증 3건</button><button class="btn primary" id="dq-run">지금 검사</button></div></div>
+    <div class="tiles">
+      <div class="card tile"><span>품질 검사 통과율</span><b>${judged ? fmtPct((sum.pass || 0) / judged * 100, 1) : '–'}</b><small>${fmtNum(judged)}건 판정 · 건너뜀 ${fmtNum(sum.skip || 0)}</small></div>
+      <div class="card tile"><span>열린 이슈</span><b><span class="${open.some((i) => i.status === 'error') ? 'neg' : ''}">${open.filter((i) => i.status === 'error').length}</span> · ${open.filter((i) => i.status === 'warn').length}</b><small>오류 · 경고 (확인 처리한 ${d.issues.length - open.length}건 제외)</small></div>
+      <div class="card tile"><span>격리된 분기</span><b>${d.quarantined.length}</b><small>검사에서 막혀 공개하지 않은 버전</small></div>
+      <div class="card tile"><span>신선도 (${esc(d.expected.label)} 기준)</span><b>${fresh}<small class="of"> / ${d.freshness.length}</small></b><small>마감이 지난 최신 분기까지 공시가 들어온 펀드</small></div>
+      <div class="card tile"><span>원본 보관</span><b>${fmtNum(d.lineage.rawFiles)}</b><small>${fmtBytes(d.lineage.rawBytes)} · 버전 ${fmtNum(d.lineage.versions)}개 (정정으로 교체 ${d.lineage.replaced})</small></div>
+    </div>
+    ${d.quarantined.length ? `<div class="card" style="margin-bottom:16px"><div class="pad"><h2>격리된 공시</h2><p class="faint small" style="margin:4px 0 0">이 버전들은 화면에 쓰이지 않습니다. 원본과 사유를 확인하고, 실제 데이터가 맞으면 공개하세요.</p></div>
+      <div class="table-wrap"><table><thead><tr><th>펀드</th><th>분기</th><th>사유</th><th>출처</th><th>받은 시각</th><th></th></tr></thead><tbody>
+      ${d.quarantined.map((q) => `<tr><td><a href="#/fund/${q.cik}"><b>${esc(q.fund)}</b></a></td><td>${esc(q.label)}</td><td class="small">${esc(q.note || '')}</td><td class="small">${esc(q.source)}</td><td class="small">${fmtTime(q.fetched_at)}</td>
+        <td class="r" style="white-space:nowrap"><button class="btn ghost" data-ver="${q.cik}|${q.period}">버전 보기</button> <button class="btn" data-rel="${q.cik}|${q.period}|${q.accession}">확인 후 공개</button></td></tr>`).join('')}
+      </tbody></table></div></div>` : ''}
+    <div class="card" style="margin-bottom:16px"><div class="pad"><h2>열린 이슈</h2></div>
+      <div class="table-wrap" style="max-height:420px"><table><thead><tr><th>상태</th><th>검사</th><th>펀드</th><th>분기</th><th>내용</th><th>시작</th><th></th></tr></thead><tbody>
+      ${d.issues.map((i) => `<tr class="${i.acked ? 'faint' : ''}"><td>${dqTag(i.status)}</td><td title="${esc(DQ[i.check_name]?.[1] || '')}">${esc(dqName(i.check_name))}</td>
+        <td>${i.cik ? `<a href="#/fund/${i.cik}">${esc(i.fund || i.cik)}</a>` : '전체'}</td><td>${i.period ? `<button class="link" data-ver="${i.cik}|${i.period}">${esc(i.period)}</button>` : '–'}</td>
+        <td class="small">${esc(i.message)}</td><td class="small">${fmtTime(i.since)}</td>
+        <td class="r">${i.acked ? '<span class="faint small">확인함</span>' : `<button class="btn ghost" data-ack="${i.check_name}|${i.cik}|${i.period}">확인</button>`}</td></tr>`).join('')
+        || '<tr><td colspan="7" class="empty">열린 이슈가 없습니다</td></tr>'}
+      </tbody></table></div></div>
+    <div class="two" style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px">
+      <div class="card"><div class="pad"><h2>검사별 결과</h2><p class="faint small" style="margin:4px 0 0">공시 검사는 공개 전 관문이기도 합니다. 오류가 나면 그 분기는 격리됩니다(신선도·티커 매핑은 경고만).</p></div>
+        <div class="table-wrap"><table><thead><tr><th>검사</th><th class="r">통과</th><th class="r">경고</th><th class="r">오류</th><th class="r">건너뜀</th></tr></thead><tbody>
+        ${d.checks.map((c) => { const x = d.summary[c] || {}; return `<tr><td><b>${esc(dqName(c))}</b><div class="nm">${esc(DQ[c]?.[1] || '')}</div></td>
+          <td class="r">${fmtNum(x.pass || 0)}</td><td class="r">${x.warn ? `<b>${x.warn}</b>` : '–'}</td><td class="r">${x.error ? `<b class="neg">${x.error}</b>` : '–'}</td><td class="r faint">${x.skip || '–'}</td></tr>`; }).join('')}
+        </tbody></table></div></div>
+      <div class="card"><div class="chart-head"><h2>실행별 검사 결과</h2><span class="faint small">최근 ${d.trend.length}회 · 수집·검사 실행마다 쌓임</span></div><div class="chart" id="dq-trend" style="height:300px"></div></div>
+    </div>
+    <div class="card" style="margin-bottom:16px"><div class="pad"><h2>실행 기록</h2><p class="faint small" style="margin:4px 0 0">수집(refresh)·과거 기록(backfill)·검사(audit)·교차 검증(reconcile)마다 한 줄. 요청 수는 호스트별 성공/실패/차단.${d.alerts ? ' 실패·격리·새 오류는 웹훅으로 알립니다.' : ' <code>ALERT_WEBHOOK_URL</code> 을 설정하면 실패·격리·새 오류를 웹훅으로 알립니다.'}</p></div>
+      <div class="table-wrap"><table><thead><tr><th class="r">#</th><th>종류</th><th>시작</th><th class="r">소요</th><th>상태</th><th class="r">펀드</th><th class="r">실패</th><th class="r">공개</th><th class="r">격리</th><th>요청</th><th>메모</th></tr></thead><tbody>
+      ${d.runs.map((r) => `<tr><td class="r faint">${r.id}</td><td>${esc(r.kind)}</td><td class="small">${fmtTime(r.started_at)}</td><td class="r small">${duration(r.started_at, r.finished_at)}</td>
+        <td>${r.status === 'running' ? '<span class="tag running">진행 중</span>' : dqTag({ ok: 'pass', partial: 'warn', failed: 'error' }[r.status] || r.status)}</td>
+        <td class="r">${r.funds || '–'}</td><td class="r">${r.failed ? `<b class="neg">${r.failed}</b>` : '–'}</td><td class="r">${r.published || '–'}</td><td class="r">${r.quarantined ? `<b>${r.quarantined}</b>` : '–'}</td>
+        <td class="small mono">${Object.entries(r.requests).map(([h, v]) => `${esc(h)} ${v.ok}${v.fail ? `/<span class="neg">${v.fail}</span>` : ''}${v.blocked ? `/<b>차단 ${v.blocked}</b>` : ''}`).join(' · ') || '–'}</td>
+        <td class="small">${esc(r.note || '')}</td></tr>`).join('') || '<tr><td colspan="11" class="empty">아직 실행 기록이 없습니다</td></tr>'}
+      </tbody></table></div></div>
+    <div class="two" style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+      <div class="card"><div class="pad"><h2>펀드별 신선도</h2><p class="faint small" style="margin:4px 0 0">13F 는 분기 말 후 45일 안에 내야 합니다. ${esc(d.expected.label)} 마감이 지났는데 공시가 없으면 경고합니다.</p></div>
+        <div class="table-wrap" style="max-height:420px"><table><thead><tr><th>펀드</th><th>최신 분기</th><th>제출일</th><th>상태</th></tr></thead><tbody>
+        ${d.freshness.map((f) => `<tr><td><a href="#/fund/${f.cik}">${esc(f.fund)}</a></td><td>${esc(f.latestLabel || '–')}</td><td class="small">${esc(f.filed || '–')}</td>
+          <td>${f.status ? dqTag(f.status) : '–'}${f.status === 'warn' ? ` <span class="small faint">${esc(f.message)}</span>` : ''}</td></tr>`).join('')}
+        </tbody></table></div></div>
+      <div class="card"><div class="pad"><h2>이슈 기록</h2><p class="faint small" style="margin:4px 0 0">검사 상태가 바뀐 순간들입니다. 통과 → 오류가 열림, 오류 → 통과가 해결입니다.</p></div>
+        <div class="table-wrap" style="max-height:420px"><table><thead><tr><th>시각</th><th>검사</th><th>대상</th><th>변화</th></tr></thead><tbody>
+        ${d.events.map((e) => `<tr><td class="small">${fmtTime(e.at)}</td><td>${esc(dqName(e.check_name))}</td><td class="small">${esc(e.fund || e.cik || '전체')} ${esc(e.period || '')}</td>
+          <td>${e.old_status ? dqTag(e.old_status) : '<span class="faint small">처음</span>'} → ${dqTag(e.new_status)}<div class="nm">${esc(e.message || '')}</div></td></tr>`).join('') || '<tr><td colspan="4" class="empty">아직 기록이 없습니다</td></tr>'}
+        </tbody></table></div></div>
+    </div>`;
+  if (d.trend.length) chart($('#dq-trend'), {
+    grid: { left: 44, right: 16, top: 24, bottom: 28 }, legend: { top: 0, right: 8, textStyle: { color: css('--text-3') } },
+    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+    xAxis: { type: 'category', data: d.trend.map((t) => `#${t.run_id}`), axisLabel: { color: css('--text-3') }, axisLine: { lineStyle: { color: css('--line') } } },
+    yAxis: { type: 'value', splitLine: { lineStyle: { color: css('--line') } }, axisLabel: { color: css('--text-3') } },
+    series: [['pass', '통과', '--good'], ['warn', '경고', '--warn'], ['error', '오류', '--crit']].map(([k, name, c]) =>
+      ({ name, type: 'bar', stack: 'dq', data: d.trend.map((t) => t[k]), itemStyle: { color: css(c) }, barMaxWidth: 28 })),
+  });
+  else $('#dq-trend').innerHTML = '<div class="empty">아직 실행 기록이 없습니다</div>';
+  $('#dq-run').onclick = guard(async (e) => { e.target.disabled = true; const r = await api('/quality/audit', { method: 'POST' }); toast('검사를 마쳤습니다'); pageData(); return r; });
+  $('#dq-rec').onclick = guard(async (e) => {
+    e.target.disabled = true; toast('다른 출처에서 받아 비교하는 중…', 10000);
+    try { const r = await api('/quality/reconcile', { method: 'POST', body: { limit: 3 } });
+      toast(r.results.map((x) => `${x.period} ${DQ_STATUS[x.status]}: ${x.message}`).join(' · ') || '비교할 공시가 없습니다', 9000); pageData();
+    } finally { e.target.disabled = false; }
+  });
+  view.querySelectorAll('[data-ack]').forEach((b) => b.onclick = guard(async () => {
+    const [check, cik, period] = b.dataset.ack.split('|'); await api('/quality/ack', { method: 'POST', body: { check, cik, period } }); pageData();
+  }));
+  view.querySelectorAll('[data-rel]').forEach((b) => b.onclick = guard(async () => {
+    const [cik, period, accession] = b.dataset.rel.split('|');
+    if (!confirm(`${period} 격리 버전을 공개할까요? 화면의 모든 계산이 이 버전을 쓰게 됩니다.`)) return;
+    await api('/quality/release', { method: 'POST', body: { cik, period, accession } }); toast('공개했습니다'); pageData();
+  }));
+  view.querySelectorAll('[data-ver]').forEach((b) => b.onclick = guard(() => versionsDialog(...b.dataset.ver.split('|'))));
+}
+async function versionsDialog(cik, period) {
+  const d = await api(`/lineage/${cik}/${period}`, { stale: false });
+  const box = modal(`<h2>${esc(d.label)} 버전 기록</h2>
+    <p class="faint small">같은 분기의 공시를 받을 때마다 한 줄이 쌓입니다. 공개 중인 버전만 화면에 쓰이고, 정정 공시로 교체된 버전과 격리된 버전도 원본과 함께 남아 있습니다.</p>
+    <div class="table-wrap" style="max-height:260px"><table><thead><tr><th>상태</th><th>공시 번호</th><th>제출일</th><th class="r">신고/파싱 행</th><th class="r">합계</th><th>공개 기간</th><th>원본</th></tr></thead><tbody>
+    ${d.versions.map((v) => `<tr><td>${dqTag(v.status)}</td><td class="mono small">${esc(v.accession.replaceAll('+', ' + '))}</td><td class="small">${esc(v.filed_at || '–')}</td>
+      <td class="r small">${v.declared_rows ?? '–'} / ${v.parsed_rows ?? '–'}</td><td class="r">${fmtUsd(v.total_value)}</td>
+      <td class="small">${v.published_at ? `${fmtTime(v.published_at)} ~ ${v.replaced_at ? fmtTime(v.replaced_at) : '현재'}` : '–'}${v.note ? `<div class="nm">${esc(v.note)}</div>` : ''}</td>
+      <td class="small mono">${v.raw.map((r) => `${esc(r.part)} ${fmtBytes(r.bytes)}`).join(', ') || '–'}</td></tr>`).join('')}
+    </tbody></table></div>
+    ${d.versions.length > 1 ? `<h3 style="margin:16px 0 8px">최근 두 버전의 차이 · ${d.diff.length}종목</h3>
+      <div class="table-wrap" style="max-height:220px"><table><thead><tr><th>종목</th><th>변화</th><th class="r">주식 수</th><th class="r">평가액</th></tr></thead><tbody>
+      ${d.diff.map((x) => `<tr><td class="mono">${esc(x.key)} ${x.kind ? `<span class="tag">${esc(x.kind)}</span>` : ''}</td><td>${{ added: '추가', removed: '삭제', changed: '변경' }[x.change]}</td>
+        <td class="r small">${x.oldShares == null ? '–' : fmtNum(x.oldShares)} → ${x.newShares == null ? '–' : fmtNum(x.newShares)}</td>
+        <td class="r small">${fmtUsd(x.oldValue)} → ${fmtUsd(x.newValue)}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">보유 내역은 같습니다</td></tr>'}
+      </tbody></table></div>` : ''}
+    <div style="text-align:right;margin-top:16px"><button class="btn" id="close" autofocus>닫기</button></div>`);
+  box.querySelector('#close').onclick = closeModal;
 }
 
 // ───────────── boot ─────────────

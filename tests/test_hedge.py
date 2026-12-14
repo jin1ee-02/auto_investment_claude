@@ -10,7 +10,7 @@ os.environ['TOSS_CLIENT_ID'] = ''
 os.environ['TOSS_CLIENT_SECRET'] = ''
 os.environ['TOSS_ENABLE_LIVE'] = 'false'
 
-from hedge import analysis, config, db, research, sources, trading  # noqa: E402
+from hedge import analysis, config, db, lineage, quality, research, sources, trading  # noqa: E402
 
 config._loaded = True       # never read the real .env in tests
 FIX = Path(__file__).parent / 'fixtures'
@@ -29,12 +29,44 @@ def put(cik, period, rows, name=None):
 class Base(unittest.TestCase):
     def setUp(self):
         for table in ('funds', 'filings', 'holdings', 'securities', 'research', 'orders', 'paper_positions', 'kv',
-                      'history', 'history_filings', 'splits', 'split_checks', 'split_unknown'):
+                      'history', 'history_filings', 'splits', 'split_checks', 'split_unknown', 'raw_files',
+                      'filing_versions', 'holdings_versions', 'runs', 'dq_results', 'dq_events', 'dq_run_stats'):
             db.run(f'DELETE FROM {table}')
         analysis.invalidate()
 
 
+class SeedTest(Base):
+    def test_new_featured_funds_arrive_once_and_removed_ones_stay_gone(self):
+        from hedge import funds_seed
+        original = funds_seed.FEATURED
+        try:
+            funds_seed.FEATURED = [('1', 'A', '', ''), ('2', 'B', '', '')]
+            self.assertEqual(funds_seed.ensure_seed(), ['1', '2'])
+            db.run("DELETE FROM funds WHERE cik='2'")                       # the user removes one
+            funds_seed.FEATURED = [('1', 'A', '', ''), ('2', 'B', '', ''), ('3', 'C', '', '')]
+            self.assertEqual(funds_seed.ensure_seed(), ['3'])
+            self.assertEqual({r['cik'] for r in db.rows('SELECT cik FROM funds')}, {'1', '3'})
+            self.assertEqual(funds_seed.ensure_seed(), [])
+        finally:
+            funds_seed.FEATURED = original
+
+    def test_databases_seeded_before_tracking_get_only_the_new_funds(self):
+        from hedge import funds_seed
+        original = funds_seed.FEATURED
+        try:
+            db.run("INSERT INTO funds(cik,name,featured) VALUES('1','A',1)")
+            db.kv_set('seeded', True)                                        # old flag, no list yet
+            funds_seed.FEATURED = [('1', 'A', '', ''), ('2', 'B', '', '')]
+            self.assertEqual(funds_seed.ensure_seed(), ['2'])
+        finally:
+            funds_seed.FEATURED = original
+
+
 class SourcesTest(Base):
+    def test_background_refresh_does_not_bring_back_a_removed_fund(self):
+        self.assertEqual(sources.refresh_fund('1697748'), ([], False))      # no fund row: nothing fetched
+        self.assertIsNone(db.one("SELECT 1 FROM funds WHERE cik='1697748'"))
+
     def test_quarters(self):
         self.assertEqual(sources.quarter_end('2026-05-15'), Q2)
         self.assertEqual(sources.quarter_end('2025-12-31'), '2025-12-31')
@@ -86,6 +118,7 @@ class SourcesTest(Base):
         self.assertEqual(name, 'Fund LLC')
         self.assertEqual([(f.accession, f.form, f.partial, f.count) for f in filings],
                          [(a, '13F-HR', False, 1000), (b, '13F-HR/A', False, 52), (c, '13F-HR/A', True, 40), (d, '13F-HR/A', True, 4)])
+        self.assertEqual(filings[0].declared_value, 1_234_000)          # Value ($000) column, in dollars
         chosen = sources.pick_filings(filings, 3)             # additions are never a period's table
         self.assertEqual([f.accession for f in chosen], [a, b])
         self.assertEqual([f.accession for f in sources.additions(filings, chosen[1])], [c])
@@ -152,13 +185,47 @@ class AnalysisTest(Base):
         put('3', Q1, [('AAA', 100, 1000), ('ZZZ', 100, 1000)])
         put('3', Q2, [('ZZZ', 100, 1000)])
         put('4', Q2, [('AAA', 1, 10)])                                   # no previous quarter
-        result = analysis.consensus(['1', '2', '3', '4'], Q2, 5.0)
+        result = analysis.consensus(['1', '2', '3', '4'], Q2, 1.0)
         self.assertEqual([m['cik'] for m in result['missing']], ['4'])
         rows = {r['key']: r for r in result['rows']}
         aaa, zzz = rows['AAA'], rows['ZZZ']
         self.assertEqual((aaa['buyCount'], aaa['newCount'], aaa['sellCount'], aaa['exitCount']), (2, 1, 1, 1))
         self.assertEqual((zzz['buyCount'], zzz['sellCount'], zzz['holdCount']), (0, 1, 2))
         self.assertNotIn('PPP', rows)
+
+    def test_consensus_filters_by_trade_weight_not_share_change(self):
+        # Fund 1 doubles a 1% position (+100% shares, a 1% trade); fund 2 adds 20% to its 50% position (a 10% trade).
+        put('1', Q1, [('AAA', 100, 1000), ('BIG', 100, 99000)])
+        put('1', Q2, [('AAA', 200, 2000), ('BIG', 100, 99000)])
+        put('2', Q1, [('AAA', 100, 1000), ('OTH', 100, 1000)])
+        put('2', Q2, [('AAA', 120, 1200), ('OTH', 100, 1000)])
+        put('3', Q1, [('AAA', 100, 1000), ('BIG', 100, 99000)])
+        put('3', Q2, [('BIG', 100, 99000)])                              # exits a 1% position
+        loose = {r['key']: r for r in analysis.consensus(['1', '2', '3'], Q2, 0.5)['rows']}
+        self.assertEqual((loose['AAA']['buyCount'], loose['AAA']['sellCount']), (2, 1))
+        self.assertAlmostEqual(loose['AAA']['buyTradeWeight'], 11.0)          # 1% + 10%
+        self.assertAlmostEqual(loose['AAA']['sellTradeWeight'], -1.0)
+        self.assertEqual((loose['AAA']['topBuyCount'], loose['AAA']['topSellCount']), (2, 1))
+        strict = {r['key']: r for r in analysis.consensus(['1', '2', '3'], Q2, 3.0)['rows']}
+        aaa = strict['AAA']
+        self.assertEqual((aaa['buyCount'], aaa['sellCount'], aaa['holdCount']), (1, 0, 2))
+        one = next(f for f in aaa['funds'] if f['cik'] == '1')
+        self.assertEqual((one['action'], one['tradeAction']), ('hold', 'add'))     # too small to count, still a purchase
+        two = next(f for f in aaa['funds'] if f['cik'] == '2')
+        self.assertAlmostEqual(two['tradeWeight'], 10.0)
+        self.assertEqual(two['rank'], 1)                                  # now its largest position
+
+    def test_selling_into_a_rally_is_still_a_sale(self):
+        # Sells 12% of the shares while the price rises 50%: the weight goes up, the trade is 9% of the book.
+        put('1', Q1, [('TTT', 100, 1000), ('OTH', 100, 1000)])
+        put('1', Q2, [('TTT', 88, 1320), ('OTH', 100, 1000)])
+        put('2', Q1, [('OTH', 100, 1000)])
+        put('2', Q2, [('OTH', 100, 1000)])
+        f = analysis.consensus(['1', '2'], Q2, 3.0)
+        ttt = next(r for r in f['rows'] if r['key'] == 'TTT')['funds'][0]
+        self.assertGreater(ttt['weightDelta'], 0)
+        self.assertAlmostEqual(ttt['tradeWeight'], -9.0)
+        self.assertEqual(ttt['action'], 'reduce')
 
     def test_copy_return(self):
         put('1', Q1, [('AAA', 100, 1000), ('BBB', 100, 1000)])
@@ -498,6 +565,350 @@ class ResearchTest(Base):
         for bad in ('BN.TO', '0A2S.IL', None):
             self.assertFalse(research.is_us_ticker(bad))
         self.assertEqual(research.research_symbol('BRK.B'), 'BRK-B')
+
+
+FORM4 = """<?xml version="1.0"?><ownershipDocument>
+<reportingOwner><reportingOwnerId><rptOwnerName>Doe Jane</rptOwnerName></reportingOwnerId>
+<reportingOwnerRelationship><isDirector>0</isDirector><isOfficer>1</isOfficer><officerTitle>EVP, CFO</officerTitle></reportingOwnerRelationship></reportingOwner>
+<nonDerivativeTable><nonDerivativeTransaction>
+<transactionDate><value>2026-11-19</value></transactionDate>
+<transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+<transactionAmounts><transactionShares><value>1434</value></transactionShares>
+<transactionPricePerShare><value>146.03</value></transactionPricePerShare>
+<transactionAcquiredDisposedCode><value>D</value></transactionAcquiredDisposedCode></transactionAmounts>
+<postTransactionAmounts><sharesOwnedFollowingTransaction><value>2686226</value></sharesOwnedFollowingTransaction></postTransactionAmounts>
+<ownershipNature><directOrIndirectOwnership><value>I</value></directOrIndirectOwnership></ownershipNature>
+</nonDerivativeTransaction></nonDerivativeTable></ownershipDocument>"""
+
+RSS = """<?xml version="1.0"?><rss><channel>
+<item><title>Chipmaker delays 10-Q - Reuters</title><pubDate>Mon, 07 Dec 2026 15:00:00 GMT</pubDate><source>Reuters</source></item>
+<item><title>Chipmaker delays 10-Q - Reuters</title><pubDate>Mon, 07 Dec 2026 16:00:00 GMT</pubDate><source>Reuters</source></item>
+<item><title>Tomorrow's story - WSJ</title><pubDate>Tue, 08 Dec 2026 15:00:00 GMT</pubDate><source>WSJ</source></item>
+<item><title>Old story - CNBC</title><pubDate>Mon, 23 Nov 2026 15:00:00 GMT</pubDate><source>CNBC</source></item>
+</channel></rss>"""
+
+
+class ResearchDataTest(unittest.TestCase):
+    """The data ta_data adds behind TradingAgents' tools, with every network call stubbed."""
+
+    def setUp(self):
+        from unittest import mock
+        from hedge import ta_data
+        self.mock, self.ta = mock, ta_data
+
+    def test_same_day_run_is_not_treated_as_historical(self):
+        from tradingagents.dataflows import date_window, router
+        import tradingagents.graph.trading_graph as trading_graph
+        saved = (date_window.get_current_date, trading_graph.get_current_date,
+                 {m: dict(v) for m, v in router.VENDOR_METHODS.items()})
+
+        def restore():
+            date_window.get_current_date, trading_graph.get_current_date = saved[0], saved[1]
+            for method, vendors in saved[2].items():
+                router.VENDOR_METHODS[method].clear()
+                router.VENDOR_METHODS[method].update(vendors)
+        self.addCleanup(restore)
+        # Korea is already on the 8th while the US market date, which dates the run, is the 7th.
+        with self.mock.patch.object(config, 'us_today', return_value='2026-12-07'):
+            self.ta.install()
+            self.assertFalse(date_window.is_historical('2026-12-07'))
+            self.assertTrue(date_window.is_historical('2026-12-04'))
+        self.assertIs(router.VENDOR_METHODS['get_news']['hedge'], self.ta.get_news)
+        self.assertIs(router.VENDOR_METHODS['get_insider_transactions']['sec_form4'], self.ta.get_insider_transactions)
+
+    def test_worker_config_routes_tools_without_touching_the_defaults(self):
+        from tradingagents.default_config import DEFAULT_CONFIG
+        from hedge.ta_worker import build_config
+        cfg = build_config()
+        self.assertEqual(cfg['tool_vendors']['get_news'], 'hedge')
+        self.assertEqual(cfg['tool_vendors']['get_insider_transactions'], 'sec_form4,yfinance')
+        self.assertNotIn('get_news', DEFAULT_CONFIG['tool_vendors'])
+
+    def test_company_name_and_8k_description(self):
+        self.assertEqual(self.ta.clean_name('NVIDIA CORP'), 'NVIDIA')
+        self.assertEqual(self.ta.clean_name('Alphabet Inc.'), 'Alphabet')
+        self.assertEqual(self.ta.clean_name('MASTERCARD INC /DE/'), 'MASTERCARD')
+        filing = {'form': '8-K', 'items': ['5.02', '9.01']}
+        self.assertEqual(self.ta.describe(filing), '8-K (5.02 director or officer departure / appointment)')
+        self.assertIn('filed late', self.ta.describe({'form': 'NT 10-Q', 'items': [], 'reportDate': '2026-12-04'}))
+
+    def test_excerpts_skip_cover_page_and_boilerplate(self):
+        eightk = ('FORM 8-K cover checkboxes ... Item 5.02. Departure of Directors. The CEO resigned. '
+                  'Item 9.01. Financial Statements and Exhibits. 99.1 Press release')
+        self.assertEqual(self.ta.excerpt({'form': '8-K', 'items': ['5.02', '9.01']}, eightk),
+                         'Item 5.02. Departure of Directors. The CEO resigned.')
+        notice = ('PART III - NARRATIVE State below in reasonable detail why Forms 10-K could not be filed '
+                  'within the prescribed time period. The board opened an investigation. PART IV - OTHER INFORMATION x')
+        self.assertEqual(self.ta.excerpt({'form': 'NT 10-Q', 'items': []}, notice),
+                         'The board opened an investigation.')
+
+    def test_form4_rows_carry_the_filing_date(self):
+        rows = self.ta.form4_rows(FORM4, '2026-11-23')
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row['filed'], row['traded'], row['insider'], row['role']),
+                         ('2026-11-23', '2026-11-19', 'Doe Jane', 'EVP, CFO'))
+        self.assertEqual((row['code'], row['meaning'], row['shares'], row['price'], row['side']),
+                         ('S', 'open-market sale', '1434', '146.03', 'D'))
+
+    def test_google_news_keeps_the_window_and_drops_duplicates(self):
+        response = self.mock.Mock(content=RSS.encode(), raise_for_status=lambda: None)
+        with self.mock.patch.object(self.ta, 'company_name', return_value='NVIDIA'), \
+                self.mock.patch.object(self.ta.requests, 'get', return_value=response) as get:
+            lines = self.ta.google_news('NVDA', '2026-11-30', '2026-12-07', 20)
+        self.assertEqual(lines, ['- 2026-12-07 · Reuters · Chipmaker delays 10-Q'])
+        url = get.call_args[0][0]
+        self.assertIn('after%3A2026-11-30', url)
+        self.assertIn('before%3A2026-12-08', url)     # Google's "before" is exclusive
+
+    def test_news_survives_a_dead_source_and_says_so(self):
+        from tradingagents.dataflows.errors import VendorUnavailableError
+        from tradingagents.dataflows.vendors.yahoo import news as yahoo_news
+        down = VendorUnavailableError('Yahoo Finance request failed: YFDataException')
+        with self.mock.patch.object(self.ta, 'sec_news', return_value='- 2026-12-04 · NT 10-Q'), \
+                self.mock.patch.object(self.ta, 'google_news', return_value=['- 2026-12-07 · Reuters · x']), \
+                self.mock.patch.object(yahoo_news, 'get_news_yfinance', side_effect=down):
+            out = self.ta.get_news('NVDA', '2026-11-30', '2026-12-07')
+        self.assertIn('NT 10-Q', out)
+        self.assertIn('Reuters', out)
+        self.assertIn('not an absence of news', out)
+        with self.mock.patch.object(self.ta, 'sec_news', side_effect=down), \
+                self.mock.patch.object(self.ta, 'google_news', side_effect=down), \
+                self.mock.patch.object(yahoo_news, 'get_news_yfinance', side_effect=down):
+            with self.assertRaises(VendorUnavailableError):
+                self.ta.get_news('NVDA', '2026-11-30', '2026-12-07')
+
+    def test_max_drawdown_finds_peak_trough_and_recovery(self):
+        import pandas as pd
+        closes = pd.Series([100, 120, 90, 110, 121, 100.0], index=pd.bdate_range('2026-01-05', periods=6))
+        depth, peak, trough, recovered = self.ta.max_drawdown(closes)
+        self.assertAlmostEqual(depth, -0.25)
+        self.assertEqual([d.strftime('%m-%d') for d in (peak, trough, recovered)], ['01-06', '01-07', '01-09'])
+        self.assertIsNone(self.ta.max_drawdown(pd.Series([1, 2, 3.0], index=pd.bdate_range('2026-01-05', periods=3))))
+
+    def test_price_risk_measures_against_the_benchmark(self):
+        import numpy as np
+        import pandas as pd
+        days = pd.bdate_range('2025-06-02', periods=300)
+        moves = np.random.default_rng(7).normal(0, 0.01, len(days) - 1)
+        bench = pd.Series(100 * np.cumprod(np.r_[1, 1 + moves]), index=days)
+        asset = pd.Series(50 * np.cumprod(np.r_[1, 1 + 2 * moves]), index=days)   # twice SPY's every move
+        text = self.ta.price_risk('XYZ', asset, bench, '2026-07-24')
+        self.assertIn('Beta against SPY: 2.00 (correlation 1.00', text)
+        self.assertIn('252 daily returns', text)
+        self.assertIn('One-day loss at 95%', text)
+        self.assertIn('excess', text)
+        self.assertNotIn('Not computed', text)
+        # A short history says what it cannot measure instead of guessing.
+        short = self.ta.price_risk('XYZ', asset.iloc[:30], bench.iloc[:30])
+        self.assertNotIn('Beta against', short)
+        self.assertIn('VaR and expected shortfall need at least 100 daily returns; there are 29', short)
+        # A split-sized fall is flagged.
+        broken = asset.copy()
+        broken.iloc[200:] /= 4
+        self.assertIn('looks like an unadjusted split', self.ta.price_risk('XYZ', broken, bench))
+
+    def test_fundamentals_carry_the_risk_figures_when_yahoo_is_down(self):
+        from tradingagents.dataflows.errors import VendorUnavailableError
+        from tradingagents.dataflows.vendors.yahoo import fundamentals as yahoo
+        down = VendorUnavailableError('Yahoo Finance request failed')
+        with self.mock.patch.object(yahoo, 'get_fundamentals', side_effect=down), \
+                self.mock.patch.object(self.ta, 'since_last_report', return_value=None), \
+                self.mock.patch.object(self.ta, 'risk_section', return_value='## Price risk (NVDA)'):
+            out = self.ta.get_fundamentals('NVDA', '2026-12-07')
+        self.assertIn('Yahoo profile unavailable', out)
+        self.assertIn('## Price risk', out)
+        with self.mock.patch.object(yahoo, 'get_fundamentals', side_effect=down), \
+                self.mock.patch.object(self.ta, 'since_last_report', return_value=None), \
+                self.mock.patch.object(self.ta, 'risk_section', side_effect=down):
+            with self.assertRaises(VendorUnavailableError):
+                self.ta.get_fundamentals('NVDA', '2026-12-07')
+
+    def test_filings_after_the_analysis_date_are_never_served(self):
+        submissions = {'filings': {'recent': {
+            'form': ['8-K', 'NT 10-Q', '8-K', '10-Q'],
+            'filingDate': ['2026-12-08', '2026-12-04', '2026-11-17', '2026-08-26'],
+            'reportDate': ['2026-12-08', '2026-12-04', '2026-11-17', '2026-07-26'],
+            'items': ['5.02,9.01', '', '2.02,9.01', ''],
+            'accessionNumber': ['0001-26-000099', '0001-26-000095', '0001-26-000088', '0001-26-000070'],
+            'primaryDocument': ['a.htm', 'b.htm', 'c.htm', 'd.htm'],
+        }}}
+        with self.mock.patch.object(self.ta, '_cik', return_value='0001045810'), \
+                self.mock.patch.object(self.ta, '_sec_get', return_value=json.dumps(submissions)):
+            found = self.ta.filings('NVDA', '2026-12-07')
+        self.assertEqual([f['filed'] for f in found], ['2026-12-04', '2026-11-17', '2026-08-26'])
+        self.assertEqual(found[1]['items'], ['2.02', '9.01'])
+        self.assertTrue(found[0]['base'].endswith('/1045810/000126000095/'))
+
+
+def rows_of(*items):
+    """items: (ticker, shares, value[, kind]) -> source rows as a provider returns them."""
+    return [{'ticker': t[0], 'cusip': 'C' + t[0], 'name': t[0] + ' INC', 'cls': 'COM', 'kind': t[3] if len(t) > 3 else '',
+             'value': float(t[2]), 'shares': float(t[1])} for t in items]
+
+
+class FakeSource:
+    """A provider with canned filings: {period: (accession, filed_at, rows, declared_rows, declared_value)}."""
+    name = 'fake'
+
+    def __init__(self, quarters):
+        self.quarters, self.fetched = quarters, []
+
+    def list_filings(self, cik):
+        return 'Fake Fund', [sources.Filing(cik, period, acc, '13F-HR', filed, 'fake', '', count, False, value)
+                             for period, (acc, filed, _rows, count, value) in self.quarters.items()]
+
+    def holdings(self, filing):
+        self.fetched.append(filing.accession)
+        return [dict(r) for r in self.quarters[filing.period][2]]
+
+
+class LineageTest(Base):
+    def test_raw_archive_is_written_once(self):
+        path = lineage.archive('13f.info', '000000000000000001', 'table', b'{"data": []}', 'json')
+        self.assertEqual(lineage.archive('13f.info', '000000000000000001', 'table', b'changed', 'json'), path)
+        self.assertEqual(lineage.read_raw(path), b'{"data": []}')
+        self.assertEqual(db.one('SELECT COUNT(*) n FROM raw_files')['n'], 1)
+
+    def test_restatement_keeps_the_old_version_and_as_of_follows_the_filing_date(self):
+        put('1', Q1, [('AAA', 100, 1000)])                                  # accession '1' + Q1, filed on Q1
+        old = db.one("SELECT accession FROM filings WHERE cik='1'")['accession']
+        data = rows_of(('AAA', 150, 1500), ('BBB', 10, 100))
+        sources.store_filing(sources.Filing('1', Q1, 'restated', '13F-HR/A', '2026-06-01', 'test', ''), sources.aggregate(data))
+        versions = {v['accession']: v for v in lineage.versions('1', Q1)}
+        self.assertIsNotNone(versions[old]['replaced_at'])
+        self.assertIsNone(versions['restated']['replaced_at'])
+        self.assertEqual(lineage.as_of('1', '2026-05-01'), {Q1: old})       # the restatement was not public yet
+        self.assertEqual(lineage.as_of('1', '2026-06-02'), {Q1: 'restated'})
+        self.assertEqual({r['key']: r['shares'] for r in lineage.holdings_as_of('1', Q1, '2026-05-01')}, {'AAA': 100})
+        changes = {d['key']: d['change'] for d in lineage.diff('1', Q1, old, 'restated')}
+        self.assertEqual(changes, {'AAA': 'changed', 'BBB': 'added'})
+
+    def test_sync_records_databases_made_before_lineage(self):
+        put('1', Q1, [('AAA', 100, 1000)])
+        db.run('DELETE FROM filing_versions'); db.run('DELETE FROM holdings_versions')
+        self.assertEqual(lineage.sync(), 1)
+        self.assertEqual(lineage.sync(), 0)
+        self.assertEqual(len(lineage.version_rows('1', Q1, f'1{Q1}')), 1)
+
+
+class QualityTest(Base):
+    def by_check(self, results):
+        return {r['check']: r for r in results}
+
+    def test_declared_totals_catch_lost_rows_and_unit_slips(self):
+        rows = sources.aggregate(rows_of(('AAA', 100, 1000), ('BBB', 10, 500)))
+        ok = self.by_check(quality.check_filing('1', Q2, rows, declared_rows=2, declared_value=1500, parsed_rows=2))
+        self.assertEqual((ok['rows_declared']['status'], ok['value_declared']['status']), ('pass', 'pass'))
+        bad = self.by_check(quality.check_filing('1', Q2, rows, declared_rows=3, declared_value=1.5, parsed_rows=2))
+        self.assertEqual(bad['rows_declared']['status'], 'error')
+        self.assertEqual(bad['value_declared']['status'], 'error')
+        self.assertIn('단위', bad['value_declared']['message'])
+        # 13f.info declares totals without option rows; EDGAR's cover page counts them.
+        with_calls = sources.aggregate(rows_of(('AAA', 100, 1000), ('BBB', 10, 500), ('AAA', 300, 3000, 'CALL')))
+        mirror = self.by_check(quality.check_filing('1', Q2, with_calls, declared_value=1500, source='13f.info'))
+        edgar = self.by_check(quality.check_filing('1', Q2, with_calls, declared_value=4500, source='SEC EDGAR'))
+        self.assertEqual((mirror['value_declared']['status'], edgar['value_declared']['status']), ('pass', 'pass'))
+        unknown = self.by_check(quality.check_filing('1', Q2, rows))
+        self.assertEqual(unknown['value_declared']['status'], 'skip')
+
+    def test_a_thousandfold_jump_is_an_error_a_big_real_move_a_warning(self):
+        put('1', Q1, [('AAA', 100, 1_000_000)])
+        jump = lambda value: self.by_check(quality.check_filing('1', Q2, sources.aggregate(rows_of(('AAA', 100, value)))))['value_jump']
+        self.assertEqual(jump(1_000_000_000)['status'], 'error')
+        self.assertEqual(jump(20_000_000)['status'], 'warn')
+        self.assertEqual(jump(1_300_000)['status'], 'pass')
+
+    def test_prices_out_of_line_with_other_funds(self):
+        for cik in ('2', '3'):
+            put(cik, Q2, [('AAA', 100, 1000), ('BBB', 100, 2000)])          # AAA $10, BBB $20
+        good = sources.aggregate(rows_of(('AAA', 50, 520), ('BBB', 10, 190)))
+        bad = sources.aggregate(rows_of(('AAA', 50, 520_000), ('BBB', 10, 190_000)))   # values in dollars x1000
+        self.assertEqual(self.by_check(quality.check_filing('1', Q2, good))['price_consistency']['status'], 'pass')
+        result = self.by_check(quality.check_filing('1', Q2, bad))['price_consistency']
+        self.assertEqual(result['status'], 'error')
+        self.assertEqual(result['details']['offenders'][0]['key'], 'AAA')
+
+    def test_freshness_follows_the_45_day_deadline(self):
+        self.assertEqual(quality.expected_period('2026-11-14'), '2026-06-30')   # Q3 still due that day
+        self.assertEqual(quality.expected_period('2026-11-15'), '2026-09-30')
+        put('1', '2026-06-30', [('AAA', 1, 1)])
+        put('2', '2026-09-30', [('AAA', 1, 1)])
+        found = {cik: self.by_check(r) for cik, r in quality.check_funds('2026-12-14')}
+        self.assertEqual(found['1']['freshness']['status'], 'warn')
+        self.assertEqual(found['1']['freshness']['metric'], 30)
+        self.assertEqual(found['2']['freshness']['status'], 'pass')
+
+    def test_status_changes_open_and_close_incidents(self):
+        r = lambda st: [quality.result('value_jump', st, st)]
+        quality.record(r('pass'), '1', Q2, 'a')                     # first-ever pass is not news
+        quality.record(r('error'), '1', Q2, 'a')
+        quality.acknowledge('value_jump', '1', Q2)
+        quality.record(r('error'), '1', Q2, 'a')                    # same problem: stays acknowledged
+        self.assertEqual(db.one('SELECT acked FROM dq_results')['acked'], 1)
+        quality.record(r('pass'), '1', Q2, 'a')
+        events = [(e['old_status'], e['new_status']) for e in db.rows('SELECT * FROM dq_events ORDER BY id')]
+        self.assertEqual(events, [('pass', 'error'), ('error', 'pass')])
+
+    def test_sources_compared_by_cusip(self):
+        ours = sources.aggregate(rows_of(('AAA', 100, 100_000), ('BBB', 10, 500)))
+        same = [dict(r, ticker=None) for r in rows_of(('AAA', 100, 100_000), ('BBB', 10, 500))]   # EDGAR has no tickers
+        self.assertEqual(quality.compare_sources(ours, same, 'x')['status'], 'pass')
+        small = quality.compare_sources(ours, rows_of(('AAA', 100, 100_000), ('BBB', 11, 500)), 'x')   # one small position
+        self.assertEqual((small['status'], small['details']['mismatched']), ('warn', ['CBBB']))
+        self.assertEqual(quality.compare_sources(ours, rows_of(('AAA', 100, 100_000), ('BBB', 11, 50_000)), 'x')['status'], 'error')
+
+    def test_cover_page_totals(self):
+        xml = (b'<edgarSubmission xmlns="http://www.sec.gov/edgar/thirteenffiler"><formData><summaryPage>'
+               b'<tableEntryTotal>42</tableEntryTotal><tableValueTotal>1234</tableValueTotal></summaryPage></formData></edgarSubmission>')
+        self.assertEqual(sources.parse_cover(xml, values_in_thousands=True), (42, 1_234_000))
+        self.assertEqual(sources.parse_cover(xml), (42, 1234))
+
+    def test_runs_count_requests_and_alert_only_when_configured(self):
+        run = quality.start_run('refresh')
+        quality.count_request('13f.info', 'ok'); quality.count_request('13f.info', 'blocked')
+        self.assertEqual(quality.finish_run(run, funds=2, failed=1), 'partial')
+        self.assertEqual(quality.runs(1)[0]['requests'], {'13f.info': {'ok': 1, 'fail': 0, 'blocked': 1}})
+        self.assertFalse(quality.notify('x'))                       # no ALERT_WEBHOOK_URL in tests
+
+
+class PublishGateTest(Base):
+    def setUp(self):
+        super().setUp()
+        db.run("INSERT INTO funds(cik,name) VALUES('9','Fake')")
+        self.original = sources.providers
+
+    def tearDown(self):
+        sources.providers = self.original
+
+    def refresh(self, quarters, **kw):
+        fake = FakeSource(quarters)
+        sources.providers = lambda: [fake]
+        result = sources.refresh_fund('9', **kw)
+        return fake, result
+
+    def test_failed_audit_quarantines_and_the_last_good_version_stays(self):
+        good = rows_of(('AAA', 100, 1000), ('BBB', 10, 500))
+        self.refresh({Q1: ('q1', '2026-05-01', good, 2, 1500)})
+        # Q1 restated with a table that does not add up to its own declared total; Q2 is fine.
+        fake, (stored, _changed) = self.refresh({Q1: ('q1b', '2026-06-01', good, 2, 1_500_000),
+                                                 Q2: ('q2', '2026-08-01', good, 2, 1500)})
+        self.assertEqual(stored, [Q2])
+        self.assertEqual(db.one("SELECT accession FROM filings WHERE cik='9' AND period=?", (Q1,))['accession'], 'q1')
+        self.assertEqual([q['accession'] for q in lineage.quarantined()], ['q1b'])
+        self.assertEqual(db.one("SELECT status FROM dq_results WHERE check_name='value_declared' AND period=?", (Q1,))['status'], 'error')
+
+        fake, _ = self.refresh({Q1: ('q1b', '2026-06-01', good, 2, 1_500_000), Q2: ('q2', '2026-08-01', good, 2, 1500)})
+        self.assertEqual(fake.fetched, [])                          # quarantined and unchanged: not downloaded again
+
+        quality.release('9', Q1, 'q1b')
+        self.assertEqual(db.one("SELECT accession FROM filings WHERE cik='9' AND period=?", (Q1,))['accession'], 'q1b')
+        self.assertEqual(lineage.quarantined(), [])
+
+    def test_versions_record_what_was_declared_and_parsed(self):
+        self.refresh({Q1: ('q1', '2026-05-01', rows_of(('AAA', 100, 1000)), 1, 1000)})
+        v = lineage.versions('9', Q1)[0]
+        self.assertEqual((v['status'], v['declared_rows'], v['parsed_rows'], v['declared_value']), ('published', 1, 1, 1000))
 
 
 if __name__ == '__main__':

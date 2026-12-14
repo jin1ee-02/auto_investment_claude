@@ -5,7 +5,8 @@ between two snapshots. Three things keep that difference honest:
 
 * stock splits  - a 2:1 split looks like every holder doubling. Detected across all
                   stored funds and the previous share count is adjusted.
-* tiny changes  - index-like rebalancing below `min_change` percent counts as HOLD.
+* tiny changes  - index-like rebalancing below `min_change` percent counts as HOLD; the
+                  consensus view also drops trades worth less than `min_weight`% of the book.
 * options       - PUT/CALL rows are shown per fund but never count as buying or selling.
 """
 import functools
@@ -241,6 +242,8 @@ def fund_diff(cik, period, min_change=0.0):
             'value': value, 'shares': shares, 'weight': weight,
             'prevValue': prev_value, 'prevShares': prev_shares, 'prevWeight': prev_weight,
             'weightDelta': weight - prev_weight if prev_weight is not None else None,
+            # Size of the trade itself as a share of last quarter's stock book: price moves drop out.
+            'tradeWeight': trade_value / prev_total * 100 if prev_filing else None,
             'changePct': change, 'action': action, 'tradeValue': trade_value, 'split': split if split != 1 else None,
         })
     positions.sort(key=lambda p: (-p['value'], -p['prevValue']))
@@ -583,24 +586,51 @@ def fund_summary(cik, period):
     return out
 
 
-def consensus(ciks, period, min_change=5.0):
-    """Tickers the selected funds bought or sold together during `period`."""
+CONSENSUS_SHARE_FLOOR = 1.0
+TOP_N = 10                       # a fund's "best ideas": its largest stock positions
+
+
+def _ranks(positions, field):
+    """1-based rank of each held position by `field`, largest first."""
+    held = sorted((p for p in positions if p[field] > 0), key=lambda p: -p[field])
+    return {p['key']: i for i, p in enumerate(held, 1)}
+
+      # share changes under 1% are rebalancing noise whatever the weight does
+
+
+def consensus(ciks, period, min_weight=0.5):
+    """Tickers the selected funds bought or sold together during `period`.
+
+    Direction comes from the share count (a price move is not a trade); size is the trade's
+    weight, the estimated trade value as a share of last quarter's stock book, so a fund that put
+    `min_weight`%p or more of its book to work counts and a token trade does not. Unlike the
+    change in weight, this ignores price: selling 12% of a position whose price rose is still a
+    sale. Trades under the threshold count as hold.
+    """
     funds = {f['cik']: f for f in db.rows(f'SELECT cik,name,manager FROM funds WHERE cik IN ({",".join("?" * len(ciks))})', ciks)} if ciks else {}
     table, included, missing = {}, [], []
     for cik in ciks:
-        diff = fund_diff(cik, period, min_change) if cik in funds else None
+        diff = fund_diff(cik, period, CONSENSUS_SHARE_FLOOR) if cik in funds else None
         if not diff or not diff['prevFiling']:
             missing.append({'cik': cik, 'name': funds.get(cik, {}).get('name', cik),
                             'reason': '이 분기 공시 없음' if not diff else '직전 분기 공시 없음'})
             continue
         included.append({'cik': cik, 'name': funds[cik]['name']})
-        for p in diff['positions']:
-            if p['kind'] != '':
-                continue
+        stocks = [p for p in diff['positions'] if p['kind'] == '']
+        rank = _ranks(stocks, 'value')               # place in the fund's stock book after the quarter
+        prev_rank = _ranks(stocks, 'prevValue')      # and before it
+        for p in stocks:
             row = table.setdefault(p['key'], {'key': p['key'], 'ticker': p['ticker'], 'name': p['name'], 'cusip': p['cusip'],
                                               'funds': []})
             row['ticker'] = row['ticker'] or p['ticker']
-            row['funds'].append({'cik': cik, 'fund': funds[cik]['name'], 'action': p['action'], 'changePct': p['changePct'],
+            action, size = p['action'], abs(p['tradeWeight'] or 0.0)
+            if action in ('new', 'add', 'exit', 'reduce') and size < min_weight:
+                action = 'hold'
+            # `action` is what the consensus counts; `tradeAction` is what the share count did, so a sale
+            # too small to count still reads as a (small) sale rather than as "unchanged".
+            row['funds'].append({'cik': cik, 'fund': funds[cik]['name'], 'action': action, 'tradeAction': p['action'],
+                                 'changePct': p['changePct'],
+                                 'tradeWeight': p['tradeWeight'], 'rank': rank.get(p['key']), 'prevRank': prev_rank.get(p['key']),
                                  'weight': p['weight'], 'prevWeight': p['prevWeight'], 'weightDelta': p['weightDelta'],
                                  'value': p['value'], 'tradeValue': p['tradeValue'], 'shares': p['shares'],
                                  'prevShares': p['prevShares']})
@@ -617,16 +647,21 @@ def consensus(ciks, period, min_change=5.0):
             'holdCount': sum(1 for x in f if x['action'] == 'hold'),
             'ownerCount': sum(1 for x in f if x['value'] > 0),
             'netCount': len(buyers) - len(sellers),
+            'buyTradeWeight': sum(x['tradeWeight'] or 0 for x in buyers),
+            'sellTradeWeight': sum(x['tradeWeight'] or 0 for x in sellers),
+            # Best ideas: buyers who now hold it in their top 10, sellers who cut it from their top 10.
+            'topBuyCount': sum(1 for x in buyers if (x['rank'] or TOP_N + 1) <= TOP_N),
+            'topSellCount': sum(1 for x in sellers if (x['prevRank'] or TOP_N + 1) <= TOP_N),
             'buyWeightDelta': sum(x['weightDelta'] or 0 for x in buyers),
             'sellWeightDelta': sum(x['weightDelta'] or 0 for x in sellers),
             'buyValue': sum(x['tradeValue'] for x in buyers), 'sellValue': -sum(x['tradeValue'] for x in sellers),
             'totalValue': sum(x['value'] for x in f),
         })
-        row['funds'].sort(key=lambda x: -abs(x['weightDelta'] or 0))
+        row['funds'].sort(key=lambda x: -abs(x['tradeWeight'] or 0))
         out.append(row)
-    out.sort(key=lambda r: (-r['netCount'], -r['buyCount'], -r['buyWeightDelta']))
+    out.sort(key=lambda r: (-r['netCount'], -r['buyCount'], -r['buyTradeWeight']))
     return {'period': period, 'periodLabel': period_label(period), 'prevPeriod': previous_period(period),
-            'funds': included, 'missing': missing, 'minChange': min_change, 'rows': out}
+            'funds': included, 'missing': missing, 'minWeight': min_weight, 'rows': out}
 
 
 @versioned(maxsize=64, history=True)

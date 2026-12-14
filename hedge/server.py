@@ -4,6 +4,7 @@ Bound to localhost only. State-changing requests must be JSON sent from the app'
 origin, so another website open in the same browser cannot trigger a refresh or an order.
 """
 import datetime as dt
+import math
 import threading
 import time
 import uvicorn
@@ -11,7 +12,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, config, db, funds_seed, research, sources, toss, trading
+from . import analysis, config, db, funds_seed, lineage, quality, research, sources, toss, trading
 
 app = FastAPI(title='Hedge Insight', docs_url=None, redoc_url=None, openapi_url=None)
 AUTO_REFRESH_HOURS = 12
@@ -64,13 +65,14 @@ def start_refresh(ciks=None, force=False):
 
 def _refresh_worker(funds, force):
     before = set(analysis.periods())
+    run_id = quality.start_run('refresh')
     try:
         for fund in funds:
             _refresh['current'] = fund['name']
             try:
                 # Clear cached analysis only when something was stored: a routine refresh that finds
                 # nothing new must not make every page recompute from scratch while it runs.
-                if sources.refresh_fund(fund['cik'], force=force)[1]:
+                if sources.refresh_fund(fund['cik'], force=force, run_id=run_id)[1]:
                     analysis.invalidate()
             except sources.SourceError as exc:
                 _refresh['errors'].append({'cik': fund['cik'], 'name': fund['name'], 'error': str(exc)})
@@ -79,6 +81,10 @@ def _refresh_worker(funds, force):
             _refresh['done'] += 1
     finally:
         db.kv_set('last_refresh', time.time())
+        try:
+            quality.audit_all(run_id)
+        finally:
+            quality.finish_run(run_id, funds=len(funds), failed=len(_refresh['errors']))
         warm()
         _refresh.update(running=False, current='', finishedAt=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),
                         newPeriods=sorted(set(analysis.periods()) - before))
@@ -107,10 +113,14 @@ def start_backfill():
 
 def _backfill_worker(funds):
     splits_changed = True       # until the split lookup says it wrote nothing
+    run_id = quality.start_run('backfill') if funds else None
     try:
         universe = sources.history_universe()
         known = {r['cusip']: r['ticker'] for r in db.rows('SELECT cusip, ticker FROM securities WHERE ticker IS NOT NULL')}
         for fund in funds:
+            if not db.one('SELECT 1 FROM funds WHERE cik=?', (fund['cik'],)):
+                _backfill['done'] += 1          # removed since this run started
+                continue
             _backfill['current'] = fund['name']
             try:
                 _backfill['added'] += sources.backfill_history(fund['cik'], universe, known)
@@ -133,8 +143,20 @@ def _backfill_worker(funds):
     finally:
         # New split records change prices everywhere; without any, only cost bases moved.
         analysis.invalidate(history_only=not splits_changed)
+        if run_id:
+            quality.finish_run(run_id, funds=len(funds), failed=sum(1 for e in _backfill['errors'] if e['cik']),
+                               note=f"과거 분기 {_backfill['added']}개 · 분할 확인 {_backfill['splitsChecked']}종목")
         _backfill.update(running=False, current='')
         warm()
+
+
+def _first_audit():
+    """Databases made before the quality checks existed get an audit at startup, not at the next refresh."""
+    run_id = quality.start_run('audit')
+    try:
+        quality.audit_all(run_id)
+    finally:
+        quality.finish_run(run_id)
 
 
 def warm():
@@ -209,12 +231,9 @@ def list_funds(period: str | None = None):
     period = resolve_period(period)
     funds = [analysis.fund_summary(f['cik'], period) for f in db.rows('SELECT cik FROM funds ORDER BY featured DESC, name')]
     newest = max((f['latestPeriod'] for f in funds if f['latestPeriod']), default=None)
-    filed = sorted((f for f in funds if f['latestFiledAt']), key=lambda f: f['latestFiledAt'], reverse=True)
     return {'period': period, 'periodLabel': sources.period_label(period) if period else None, 'funds': funds,
             'newest': newest and {'period': newest, 'label': sources.period_label(newest),
-                                  'filed': sum(1 for f in funds if f['latestPeriod'] == newest)},
-            'recent': [{'cik': f['cik'], 'name': f['name'], 'period': f['latestPeriod'], 'label': f['latestLabel'],
-                        'filedAt': f['latestFiledAt']} for f in filed[:8]]}
+                                  'filed': sum(1 for f in funds if f['latestPeriod'] == newest)}}
 
 
 @app.get('/api/funds/search')
@@ -239,7 +258,7 @@ async def add_fund(request: Request):
     if db.one('SELECT 1 FROM funds WHERE cik=?', (cik,)):
         raise HTTPException(409, '이미 추가된 기관입니다')
     try:
-        periods, _changed = sources.refresh_fund(cik)     # verifies the CIK and stores its filings
+        periods, _changed = sources.refresh_fund(cik, create=True)     # verifies the CIK and stores its filings
     except sources.SourceError as exc:
         db.run('DELETE FROM funds WHERE cik=? AND last_refresh IS NULL', (cik,))
         raise HTTPException(404, f'13F 공시를 가져오지 못했습니다: {exc}')
@@ -257,6 +276,8 @@ def remove_fund(cik: str):
         c.execute('DELETE FROM history WHERE cik=?', (cik,))
         c.execute('DELETE FROM history_filings WHERE cik=?', (cik,))
         c.execute('DELETE FROM kv WHERE key=?', (f'history_done:{cik}',))
+        lineage.forget_fund(c, cik)
+        c.execute('DELETE FROM dq_results WHERE cik=?', (cik,))
     db.kv_set('selection', [c for c in (db.kv_get('selection') or []) if c != cik])
     analysis.invalidate()
     return {'ok': True}
@@ -311,17 +332,19 @@ async def set_selection(request: Request):
 # ───────────────────────────── API: consensus ─────────────────────────────
 
 @app.get('/api/consensus')
-def consensus(period: str | None = None, minChange: float = 5.0, limit: int = 150):
+def consensus(period: str | None = None, minWeight: float = 0.5, limit: int = 150):
     period = resolve_period(period)
     ciks = selection()
+    min_weight = max(0.0, min(minWeight, 100.0)) if math.isfinite(minWeight) else 0.5
     if not period or not ciks:
-        return {'period': period, 'funds': [], 'missing': [], 'buys': [], 'sells': [], 'minChange': minChange}
-    result = analysis.consensus(ciks, period, max(0.0, min(minChange, 100.0)))
+        return {'period': period, 'funds': [], 'missing': [], 'buys': [], 'sells': [], 'minWeight': min_weight}
+    result = analysis.consensus(ciks, period, min_weight)
     rows = attach_research(result.pop('rows'))
     for row in rows:
         row['researchable'] = research.is_us_ticker(row['ticker'])
-    buys = sorted((r for r in rows if r['buyCount']), key=lambda r: (-r['buyCount'], -r['newCount'], -r['buyWeightDelta']))
-    sells = sorted((r for r in rows if r['sellCount']), key=lambda r: (-r['sellCount'], -r['exitCount'], r['sellWeightDelta']))
+    # How many funds, then how much of their books they moved: three funds each putting 8% to work beat three putting 0.6%.
+    buys = sorted((r for r in rows if r['buyCount']), key=lambda r: (-r['buyCount'], -r['buyTradeWeight']))
+    sells = sorted((r for r in rows if r['sellCount']), key=lambda r: (-r['sellCount'], r['sellTradeWeight']))
     return {**result, 'buys': buys[:limit], 'sells': sells[:limit], 'buyTotal': len(buys), 'sellTotal': len(sells)}
 
 
@@ -442,17 +465,105 @@ async def paper_reset(request: Request):
     return {'ok': True}
 
 
+# ───────────────────────────── API: data quality & lineage ─────────────────────────────
+
+@app.get('/api/quality')
+def quality_status():
+    funds = {f['cik']: f for f in db.rows('SELECT cik, name, manager FROM funds')}
+    want = quality.expected_period()
+    fresh = {r['cik']: r for r in db.rows("SELECT cik, status, message, metric, since FROM dq_results WHERE check_name='freshness'")}
+    latest = {r['cik']: r for r in db.rows('SELECT cik, MAX(period) period, MAX(filed_at) filed FROM filings GROUP BY cik')}
+    freshness = sorted(({'cik': cik, 'fund': f['name'], 'latest': latest.get(cik, {}).get('period'),
+                         'latestLabel': sources.period_label(latest[cik]['period']) if latest.get(cik, {}).get('period') else None,
+                         'filed': latest.get(cik, {}).get('filed'), 'status': fresh.get(cik, {}).get('status'),
+                         'message': fresh.get(cik, {}).get('message'), 'daysLate': fresh.get(cik, {}).get('metric')}
+                        for cik, f in funds.items()), key=lambda r: (r['status'] != 'warn', r['fund']))
+    trend = db.rows('SELECT s.run_id, r.started_at, SUM(s.pass) pass, SUM(s.warn) warn, SUM(s.error) error '
+                    'FROM dq_run_stats s JOIN runs r ON r.id=s.run_id GROUP BY s.run_id ORDER BY s.run_id DESC LIMIT 30')
+    for q in (quarantined := lineage.quarantined()):
+        q['label'] = sources.period_label(q['period'])
+    return {'expected': {'period': want, 'label': sources.period_label(want)},
+            'summary': quality.summary(), 'issues': quality.issues(), 'quarantined': quarantined,
+            'freshness': freshness, 'runs': quality.runs(15), 'trend': trend[::-1],
+            'events': db.rows('SELECT e.*, f.name fund FROM dq_events e LEFT JOIN funds f ON f.cik=e.cik ORDER BY e.id DESC LIMIT 40'),
+            'lineage': lineage.stats(), 'checks': list(quality.FILING_CHECKS + quality.FUND_CHECKS) + ['cross_source'],
+            'alerts': bool(config.env('ALERT_WEBHOOK_URL'))}
+
+
+@app.post('/api/quality/audit')
+async def quality_audit(request: Request):
+    run_id = quality.start_run('audit')
+    try:
+        counts = quality.audit_all(run_id)
+    finally:
+        quality.finish_run(run_id)
+    return {'summary': counts}
+
+
+@app.post('/api/quality/reconcile')
+async def quality_reconcile(request: Request):
+    body = await request.json()
+    run_id = quality.start_run('reconcile')
+    try:
+        results = quality.reconcile(max(1, min(int(body.get('limit') or 3), 10)), run_id)
+    finally:
+        quality.finish_run(run_id, funds=0)
+    return {'results': results}
+
+
+@app.post('/api/quality/release')
+async def quality_release(request: Request):
+    body = await request.json()
+    try:
+        quality.release(str(body.get('cik', '')), str(body.get('period', '')), str(body.get('accession', '')))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    analysis.invalidate()
+    return {'ok': True}
+
+
+@app.post('/api/quality/ack')
+async def quality_ack(request: Request):
+    body = await request.json()
+    quality.acknowledge(str(body.get('check', '')), str(body.get('cik', '')), str(body.get('period', '')))
+    return {'ok': True}
+
+
+@app.get('/api/lineage/{cik}/{period}')
+def lineage_versions(cik: str, period: str):
+    fund_or_404(cik)
+    versions = lineage.versions(cik, period)
+    for v in versions:
+        v['raw'] = db.rows('SELECT path, part, bytes, sha256 FROM raw_files WHERE accession IN (%s)'
+                           % ','.join('?' * len(v['accession'].split('+'))), v['accession'].split('+'))
+    diff = lineage.diff(cik, period, versions[1]['accession'], versions[0]['accession']) if len(versions) > 1 else []
+    return {'versions': versions, 'diff': diff[:200], 'label': sources.period_label(period)}
+
+
+@app.get('/api/lineage/{cik}')
+def lineage_as_of(cik: str, date: str, basis: str = 'filed'):
+    """Point-in-time: which version of each quarter was knowable on `date` (basis=filed) or served (basis=system)."""
+    fund_or_404(cik)
+    found = lineage.as_of(cik, date, 'system' if basis == 'system' else 'filed')
+    return {'date': date, 'basis': basis, 'periods': [{'period': p, 'label': sources.period_label(p), 'accession': a}
+                                                      for p, a in sorted(found.items(), reverse=True)]}
+
+
 app.mount('/', StaticFiles(directory=config.WEB, html=True), name='web')
 
 
 def main():
     config.load_env()
-    funds_seed.ensure_seed()
+    new_funds = funds_seed.ensure_seed()
     sources.sync_history()
+    if lineage.sync() or not db.one('SELECT 1 FROM dq_results LIMIT 1'):
+        threading.Thread(target=_first_audit, name='audit', daemon=True).start()
     research.start()
     warm()
     start_backfill()
     threading.Thread(target=_scheduler, name='refresh', daemon=True).start()
+    if new_funds:       # funds just added to the featured list: fetch their filings now, not at the next 12-hour run
+        start_refresh(new_funds)
     port = int(config.env('PORT', '8765'))
     print(f'Hedge Insight → http://127.0.0.1:{port}')
     uvicorn.run(app, host='127.0.0.1', port=port, log_level='warning')

@@ -1,4 +1,5 @@
 """Paths and .env loading. The process environment always wins over the file."""
+import datetime as dt
 import os
 import re
 from pathlib import Path
@@ -31,6 +32,15 @@ def load_env():
 def env(key, default=''):
     load_env()
     return os.environ.get(key, '') or default
+
+
+def us_today():
+    """Current US market date, so the analysis date is never in the future over there."""
+    try:
+        from zoneinfo import ZoneInfo
+        return dt.datetime.now(ZoneInfo('America/New_York')).date().isoformat()
+    except Exception:
+        return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=5)).date().isoformat()
 
 
 PROVIDER_KEYS = {

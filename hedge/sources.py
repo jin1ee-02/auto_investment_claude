@@ -25,7 +25,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from . import config, db, funds_seed
+from . import config, db, funds_seed, lineage, quality
 
 EDGAR_COOLDOWN_SECONDS = 6 * 3600
 APP_UA = 'hedge-insight-claude/1.0 (personal research tool)'
@@ -48,8 +48,9 @@ class Filing:
     filed_at: str
     source: str
     url: str
-    count: int | None = None
+    count: int | None = None             # rows the filing declares (cover page / source listing)
     partial: bool = False    # a "new holdings" amendment: rows to add to the period's table, not a table
+    declared_value: float | None = None  # total value the filing declares, US dollars
 
 
 class _Throttle:
@@ -141,7 +142,9 @@ class ThirteenFInfo:
         try:
             r = _client.get(self.base + path, headers={'User-Agent': APP_UA})
         except httpx.HTTPError as exc:
+            quality.count_request('13f.info', 'fail')
             raise SourceError(f'13f.info 연결 실패: {type(exc).__name__}') from None
+        quality.count_request('13f.info', 'ok' if r.status_code == 200 else 'blocked' if r.status_code in (403, 429) else 'fail')
         if r.status_code == 404:
             raise SourceError('13f.info 에 해당 기관이 없습니다')
         if r.status_code in (403, 429):
@@ -167,6 +170,9 @@ class ThirteenFInfo:
             form = re.search(r'text-center truncate" title="([^"]+)"', block)
             filed = re.findall(r'data-order="(\d{4}-\d{2}-\d{2})"', block)
             count = re.search(r'text-right">\s*([\d,]+)\s*</td>', block)
+            # Value ($000) is the second right-aligned cell; data-order carries the unrounded figure.
+            cells = re.findall(r'<td class="[^"]*text-right"(?: data-order="([\d.]+)")?>\s*([\d,.]+)\s*</td>', block)
+            value = cells[1][0] or cells[1][1].replace(',', '') if len(cells) > 1 else None
             if not head or not form or len(filed) < 2:
                 continue
             label = form.group(1).strip().upper()
@@ -175,11 +181,14 @@ class ThirteenFInfo:
             form, partial = self.FORMS.get(label, (label, False))
             filings.append(Filing(str(int(cik)), quarter_end(head.group(1)), head.group(3), form,
                                   filed[-1], self.name, self.base + head.group(2),
-                                  int(count.group(1).replace(',', '')) if count else None, partial))
+                                  int(count.group(1).replace(',', '')) if count else None, partial,
+                                  float(value) * 1000 if value else None))
         return (re.sub(r'\s+', ' ', name.group(1)) if name else ''), filings
 
     def holdings(self, filing):
-        data = self._get(f'/data/13f/{filing.accession}').json().get('data')
+        response = self._get(f'/data/13f/{filing.accession}')
+        lineage.archive(self.name, filing.accession, 'table', response.content, 'json')
+        data = response.json().get('data')
         if not isinstance(data, list):
             raise SourceError('13f.info 데이터 형식이 바뀌었습니다')
         rows = []
@@ -251,7 +260,9 @@ class Edgar:
         try:
             r = _client.get(url, headers={'User-Agent': ua, 'Accept-Encoding': 'gzip, deflate'})
         except httpx.HTTPError as exc:
+            quality.count_request('sec.gov', 'fail')
             raise SourceError(f'SEC 연결 실패: {type(exc).__name__}') from None
+        quality.count_request('sec.gov', 'ok' if r.status_code == 200 else 'blocked' if r.status_code in (403, 429) else 'fail')
         if r.status_code in (403, 429):
             db.kv_set('edgar_cooldown_until', time.time() + EDGAR_COOLDOWN_SECONDS)
             raise SourceBlocked(f'SEC 가 이 네트워크의 자동 요청을 거부했습니다 (HTTP {r.status_code})')
@@ -286,9 +297,31 @@ class Edgar:
         return max(items, key=lambda i: int(i.get('size') or 0))['name']
 
     def holdings(self, filing):
+        """Rows of the information table. Also reads the cover page's declared totals into `filing`."""
         index = self._get(filing.url + 'index.json').json()
+        thousands = filing.filed_at < '2023-01-03'
         xml = self._get(filing.url + self.table_name(index)).content
-        return parse_information_table(xml, values_in_thousands=filing.filed_at < '2023-01-03')
+        lineage.archive(self.name, filing.accession, 'table', xml, 'xml')
+        if any(i['name'].lower() == 'primary_doc.xml' for i in index['directory']['item']):
+            cover = self._get(filing.url + 'primary_doc.xml').content
+            lineage.archive(self.name, filing.accession, 'cover', cover, 'xml')
+            filing.count, filing.declared_value = parse_cover(cover, thousands)
+        return parse_information_table(xml, values_in_thousands=thousands)
+
+
+def parse_cover(xml_bytes, values_in_thousands=False):
+    """(declared rows, declared total in dollars) from a 13F cover page (primary_doc.xml)."""
+    found = {}
+    for node in ET.fromstring(xml_bytes).iter():
+        tag = node.tag.rsplit('}', 1)[-1]
+        if tag in ('tableEntryTotal', 'tableValueTotal') and (node.text or '').strip():
+            try:
+                found[tag] = float(node.text.strip().replace(',', ''))
+            except ValueError:
+                pass
+    rows = int(found['tableEntryTotal']) if 'tableEntryTotal' in found else None
+    value = found.get('tableValueTotal')
+    return rows, (value * (1000 if values_in_thousands else 1) if value is not None else None)
 
 
 # ───────────────────────────── CUSIP → ticker ─────────────────────────────
@@ -348,10 +381,12 @@ def openfigi_lookup(cusips):
         try:
             r = _client.post('https://api.openfigi.com/v3/mapping', headers=headers,
                              content=json.dumps([{'idType': 'ID_CUSIP', 'idValue': c, 'exchCode': 'US'} for c in chunk]))
+            quality.count_request('openfigi', 'ok' if r.status_code == 200 else 'blocked' if r.status_code == 429 else 'fail')
             if r.status_code != 200:
                 break
             results = r.json()
         except (httpx.HTTPError, ValueError):
+            quality.count_request('openfigi', 'fail')
             break
         with db.tx() as c:
             for cusip, item in zip(chunk, results):
@@ -389,14 +424,25 @@ def source_status():
 HISTORY_QUARTERS = 8     # two years: enough for performance and AUM history
 
 
-def refresh_fund(cik, quarters=HISTORY_QUARTERS, force=False):
-    """Fetch the newest `quarters` filings of one fund.
+def _sum_known(values):
+    values = list(values)
+    return sum(values) if values and all(v is not None for v in values) else None
+
+
+def refresh_fund(cik, quarters=HISTORY_QUARTERS, force=False, create=False, run_id=None):
+    """Fetch the newest `quarters` filings of one fund: write, audit, then publish (see lineage.py).
 
     Returns (periods stored, changed). `changed` is False when every filing was already
     stored as is and the fund's name did not move, so cached analysis can be kept.
+    A quarter that fails an audit is kept as a quarantined version and left out of the
+    published tables, which go on serving its previous version.
+    Only `create=True` (adding a fund) may make a fund row: a background refresh that still
+    holds a fund removed meanwhile must not bring it back.
     """
     cik = str(int(cik))
     before = db.one('SELECT name FROM funds WHERE cik=?', (cik,))
+    if before is None and not create:
+        return [], False
     last_error = None
     for provider in providers():
         try:
@@ -407,22 +453,43 @@ def refresh_fund(cik, quarters=HISTORY_QUARTERS, force=False):
             former = [f for old in funds_seed.PREDECESSORS.get(cik, ())
                       for f in pick_filings(provider.list_filings(old)[1], 99)]
             stored, wrote = [], False
-            for filing in chosen:
+            # Oldest first, so each quarter is audited against the one before it.
+            for filing in sorted(chosen, key=lambda f: f.period):
                 # One period's table = the chosen filing + later "new holdings" amendments
                 # + what a predecessor filer reported for the same period.
                 parts = [filing] + additions(filings, filing) + [f for f in former if f.period == filing.period]
                 merged = '+'.join(p.accession for p in parts)
                 existing = db.one('SELECT accession FROM filings WHERE cik=? AND period=?', (cik, filing.period))
-                if existing and existing['accession'] == merged and not force:
+                served = bool(existing) and existing['accession'] == merged
+                if served and not force:
                     stored.append(filing.period)
                     continue
-                rows = finalize([r for p in parts for r in provider.holdings(p)])
+                if not force and lineage.status_of(cik, filing.period, merged) == 'quarantined':
+                    continue            # already held back: waits for a new filing or a person
+                raw = [provider.holdings(p) for p in parts]
+                meta = {'run_id': run_id, 'parsed_rows': sum(len(r) for r in raw),
+                        'declared_rows': _sum_known(p.count for p in parts),
+                        'declared_value': _sum_known(p.declared_value for p in parts)}
+                rows = finalize([r for part in raw for r in part])
                 filing.accession = merged
-                store_filing(filing, rows)
+                lineage.stage(filing, rows, meta)
+                problems = quality.audit_filing(filing, rows, meta, run_id)
+                # A refetch of the version already served is reported, not gated: there is no older good one to keep.
+                if problems and not served:
+                    lineage.set_status(cik, filing.period, merged, 'quarantined', ' · '.join(p['message'] for p in problems))
+                    continue
+                store_filing(filing, rows, meta)
                 stored.append(filing.period)
                 wrote = True
             with db.tx() as c:
-                c.execute('INSERT INTO funds(cik,name) VALUES(?,?) ON CONFLICT(cik) DO NOTHING', (cik, name or cik))
+                if create:
+                    c.execute('INSERT INTO funds(cik,name) VALUES(?,?) ON CONFLICT(cik) DO NOTHING', (cik, name or cik))
+                elif not c.execute('SELECT 1 FROM funds WHERE cik=?', (cik,)).fetchone():
+                    # removed while its filings were downloading: drop what was just stored
+                    c.execute('DELETE FROM holdings WHERE cik=?', (cik,))
+                    c.execute('DELETE FROM filings WHERE cik=?', (cik,))
+                    lineage.forget_fund(c, cik)
+                    return [], False
                 c.execute("UPDATE funds SET last_refresh=?, last_error=NULL, name=CASE WHEN featured=1 THEN name ELSE ? END "
                           'WHERE cik=?', (dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'), name or cik, cik))
                 if name:
@@ -436,9 +503,11 @@ def refresh_fund(cik, quarters=HISTORY_QUARTERS, force=False):
     raise last_error
 
 
-def store_filing(filing, rows):
+def store_filing(filing, rows, meta=None):
+    """Publish one fund-quarter: replace it in the served tables and record the version."""
     equity = [r for r in rows if r['kind'] != 'PRN']
     with db.tx() as c:
+        lineage.publish(c, filing, rows, meta)
         c.execute('DELETE FROM holdings WHERE cik=? AND period=?', (filing.cik, filing.period))
         c.executemany('INSERT INTO holdings(cik,period,key,kind,ticker,cusip,name,cls,value,shares) VALUES(?,?,?,?,?,?,?,?,?,?)',
                       [(filing.cik, filing.period, r['key'], r['kind'], r['ticker'], r['cusip'], r['name'], r['cls'],

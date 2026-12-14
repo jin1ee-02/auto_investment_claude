@@ -3,13 +3,14 @@
     python -m hedge.ta_worker TICKER YYYY-MM-DD result.json
 
 The upstream graph (analysts -> bull/bear debate -> trader -> risk debate -> portfolio
-manager) is used unmodified. Progress is printed as one JSON object per line so the
-parent can show which stage is running; the full result goes to the output file.
+manager) is used unmodified; `ta_data` only adds data sources behind three of its tools.
+Progress is printed as one JSON object per line so the parent can show which stage is
+running; the full result goes to the output file.
 """
 import json
 import sys
 
-from . import config
+from . import config, ta_data
 
 # state field -> (stage shown while the *next* thing is being produced)
 STAGES = [
@@ -59,6 +60,8 @@ def build_config():
         'output_language': rc['language'],
         'results_dir': str(base / 'logs'), 'data_cache_dir': str(base / 'cache'),
         'memory_log_path': str(base / 'memory' / 'trading_memory.md'),
+        # A new dict: DEFAULT_CONFIG.copy() is shallow, and its own one must stay untouched.
+        'tool_vendors': {**DEFAULT_CONFIG.get('tool_vendors', {}), **ta_data.TOOL_VENDORS},
     })
     if rc['maxTokens']:
         cfg['max_tokens'] = rc['maxTokens']
@@ -68,6 +71,7 @@ def build_config():
 def main(ticker, trade_date, out_path):
     config.load_env()
     emit(event='stage', done=0, total=len(STAGES), stage='에이전트 준비')
+    ta_data.install()
     from tradingagents.graph.trading_graph import TradingAgentsGraph
     graph = TradingAgentsGraph(debug=False, config=build_config())
     graph.graph = StreamingGraph(graph.graph)

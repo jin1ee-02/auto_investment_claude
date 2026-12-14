@@ -109,6 +109,10 @@ body:has(main[aria-busy]) .top::after { content: ""; position: absolute; left: 0
 .btn.ghost { background: transparent; }
 .btn.sm { height: 26px; padding: 0 10px; font-size: 12px; }
 .btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn-group { display: inline-flex; }
+.btn-group .btn + .btn { margin-left: -1px; }
+.btn-group .btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.btn-group .btn:last-child { border-top-left-radius: 0; border-bottom-left-radius: 0; }
 input[type=text], input[type=number], select { height: 32px; border: 1px solid var(--line-strong); background: var(--bg); padding: 0 10px; border-radius: var(--r-ctl); font-size: 13px; transition: border-color .15s; }
 input[type=text]:hover, input[type=number]:hover, select:hover { border-color: #444; }
 input::placeholder { color: var(--text-3); }
@@ -173,8 +177,16 @@ input[type=checkbox] { width: 15px; height: 15px; margin: 0; accent-color: var(-
 .tag.exit::before, .tag.reduce::before, .tag.Sell::before, .tag.Underweight::before { content: "▼"; color: var(--down); font-size: 8px; }
 .tag.Buy, .tag.new { background: var(--up-soft); border-color: rgba(242,85,74,.3); }
 .tag.Sell, .tag.exit { background: var(--down-soft); border-color: rgba(76,154,255,.3); }
+.tag.minor { opacity: .6; border-style: dashed; background: none; }
+.tag.top { font-family: var(--mono); font-size: 10px; color: var(--text); border-color: var(--line-strong); }
 .tag.running::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--warn); animation: pulse 1s infinite; }
 .tag.error::before { content: "!"; color: var(--crit); font-weight: 700; }
+.tag.dq::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); }
+.tag.dq-pass::before, .tag.dq-published::before { background: var(--good); }
+.tag.dq-warn::before { background: var(--warn); }
+.tag.dq-error::before, .tag.dq-quarantined::before { background: var(--crit); }
+.tag.dq-error, .tag.dq-quarantined { color: var(--text); border-color: rgba(242,85,74,.35); }
+button.link { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
 @keyframes pulse { 50% { opacity: .25; } }
 .pos { color: var(--up); } .neg { color: var(--down); }
 
@@ -267,11 +279,6 @@ tbody tr.click:hover, tbody tr:hover { background: #111; }
 tr.cur td { background: var(--surface-2); }
 
 /* ── fund list: who has filed what ── */
-.recent { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 16px; padding: 12px 20px; }
-.recent h3 { margin-right: 10px; font-size: 12px; color: var(--text-3); font-weight: 400; }
-.recent a.chip { transition: border-color .15s, color .15s; }
-.recent a.chip:hover { border-color: #555; color: var(--text); }
-.recent a.chip b { color: var(--text); font-weight: 500; }
 .fund-latest { margin-top: 2px; font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fund-latest b { color: var(--text-2); font-weight: 500; }
 .fund-latest .tag { margin-left: 4px; font-size: 10px; padding: 0 5px; }

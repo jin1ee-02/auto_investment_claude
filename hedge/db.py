@@ -48,6 +48,46 @@ CREATE TABLE IF NOT EXISTS splits(key TEXT NOT NULL, period TEXT NOT NULL, facto
 CREATE TABLE IF NOT EXISTS split_checks(key TEXT PRIMARY KEY, upto TEXT NOT NULL);
 -- Tickers Yahoo had no prices for (delisted, renamed): not asked again, left to the 13F split rule.
 CREATE TABLE IF NOT EXISTS split_unknown(key TEXT PRIMARY KEY, upto TEXT NOT NULL);
+
+-- ── lineage: write-audit-publish ──
+-- Responses exactly as fetched, gzip files under data/raw/. Written once, never rewritten.
+CREATE TABLE IF NOT EXISTS raw_files(
+  path TEXT PRIMARY KEY, source TEXT NOT NULL, accession TEXT NOT NULL, part TEXT NOT NULL,
+  sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, fetched_at TEXT NOT NULL);
+-- Every version of a fund-quarter ever fetched (append-only). `holdings`/`filings` hold only the
+-- published one. status: staged (fetched, being audited) | published | quarantined (failed an audit).
+-- published_at/replaced_at give system time; filed_at gives when the public could know it.
+CREATE TABLE IF NOT EXISTS filing_versions(
+  cik TEXT NOT NULL, period TEXT NOT NULL, accession TEXT NOT NULL, form TEXT, filed_at TEXT,
+  source TEXT, source_url TEXT, declared_rows INTEGER, declared_value REAL, parsed_rows INTEGER,
+  total_value REAL, positions INTEGER, status TEXT NOT NULL, note TEXT, run_id INTEGER,
+  fetched_at TEXT NOT NULL, published_at TEXT, replaced_at TEXT,
+  PRIMARY KEY(cik, period, accession));
+CREATE TABLE IF NOT EXISTS holdings_versions(
+  cik TEXT NOT NULL, period TEXT NOT NULL, accession TEXT NOT NULL, key TEXT NOT NULL, kind TEXT NOT NULL,
+  ticker TEXT, cusip TEXT, name TEXT, cls TEXT, value REAL NOT NULL, shares REAL NOT NULL,
+  PRIMARY KEY(cik, period, accession, key, kind)) WITHOUT ROWID;
+
+-- ── observability ──
+-- One row per collection or audit run; requests = {host: {ok, fail, blocked}} made during the run.
+CREATE TABLE IF NOT EXISTS runs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT,
+  status TEXT, funds INTEGER DEFAULT 0, failed INTEGER DEFAULT 0, published INTEGER DEFAULT 0,
+  quarantined INTEGER DEFAULT 0, requests TEXT, note TEXT);
+-- Current state of every data-quality check: one row per (check, fund, quarter); '' = not scoped.
+-- status: pass | warn | error | skip. since = when the current status began.
+CREATE TABLE IF NOT EXISTS dq_results(
+  check_name TEXT NOT NULL, cik TEXT NOT NULL DEFAULT '', period TEXT NOT NULL DEFAULT '', accession TEXT,
+  status TEXT NOT NULL, metric REAL, message TEXT, details TEXT, run_id INTEGER, checked_at TEXT NOT NULL,
+  since TEXT NOT NULL, acked INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(check_name, cik, period));
+-- Status changes of a check: the incident log (opened = turned warn/error, resolved = back to pass).
+CREATE TABLE IF NOT EXISTS dq_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, check_name TEXT NOT NULL, cik TEXT, period TEXT,
+  old_status TEXT, new_status TEXT NOT NULL, message TEXT, run_id INTEGER);
+CREATE TABLE IF NOT EXISTS dq_run_stats(
+  run_id INTEGER NOT NULL, check_name TEXT NOT NULL, pass INTEGER, warn INTEGER, error INTEGER,
+  PRIMARY KEY(run_id, check_name));
 '''
 
 _local = threading.local()

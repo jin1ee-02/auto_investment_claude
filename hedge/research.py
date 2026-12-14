@@ -28,15 +28,6 @@ def now():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
 
 
-def us_today():
-    """Current US market date, so the analysis date is never in the future over there."""
-    try:
-        from zoneinfo import ZoneInfo
-        return dt.datetime.now(ZoneInfo('America/New_York')).date().isoformat()
-    except Exception:
-        return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=5)).date().isoformat()
-
-
 def research_symbol(ticker):
     """13F tickers use '.', the market-data vendor uses '-' for share classes (BRK.B -> BRK-B)."""
     return re.sub(r'\.([A-Z])$', r'-\1', ticker.upper())
@@ -101,7 +92,7 @@ def enqueue(tickers, context=None, force=False, fresh_days=FRESH_DAYS):
             continue
         cur = db.run('INSERT INTO research(ticker,trade_date,status,stage,context,provider,deep_model,quick_model) '
                      "VALUES(?,?,'queued','대기',?,?,?,?)",
-                     (ticker, us_today(), json.dumps((context or {}).get(ticker), ensure_ascii=False),
+                     (ticker, config.us_today(), json.dumps((context or {}).get(ticker), ensure_ascii=False),
                       rc['provider'], rc['deepModel'], rc['quickModel']))
         queued.append({'ticker': ticker, 'id': cur.lastrowid})
     _wake.set()
